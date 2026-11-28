@@ -18,5 +18,14 @@ jobs:
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: uiCam-beta-v0.1-apk
+          name: uiCam-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+      - name: Build release (R8, lebih ngebut)
+        continue-on-error: true
+        run: gradle assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uiCam-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore

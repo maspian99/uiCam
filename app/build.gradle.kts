@@ -11,11 +11,17 @@ android {
         applicationId = "com.uicam.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 3
-        versionName = "beta v0.1.2"
+        versionCode = 4
+        versionName = "beta v0.1.3"
     }
     buildTypes {
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // ditandatangani kunci debug agar APK release bisa langsung dipasang
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -36,8 +42,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
 
-    val camerax = "1.3.4"
+    val camerax = "1.4.0"
     implementation("androidx.camera:camera-core:$camerax")
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")

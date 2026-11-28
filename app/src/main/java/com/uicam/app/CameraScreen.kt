@@ -4,7 +4,15 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.widget.Toast
 import androidx.camera.core.CameraSelector
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,6 +20,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,7 +49,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,6 +59,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -59,12 +72,16 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -81,25 +98,43 @@ import kotlin.math.roundToInt
 
 private val Yellow = Color(0xFFFFD60A)
 
-/** Liquid glass: gradasi tembus pandang, tepi berkilau, pantulan hangat kiri & dingin kanan. */
+/** Pegas ala iOS untuk semua animasi UI. */
+private fun <T> ios() = spring<T>(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow)
+
+/**
+ * Liquid glass ringan (tanpa blur real-time di atas preview): gradasi translusen berlapis,
+ * pantulan hangat/dingin di tepi, pita specular yang bergeser mengikuti kemiringan HP,
+ * border berkilau, dan bayangan halus.
+ */
 fun Modifier.glass(shape: Shape = RoundedCornerShape(22.dp)): Modifier =
-    this.clip(shape)
-        .background(Brush.linearGradient(listOf(Color.White.copy(0.38f), Color.White.copy(0.09f), Color.White.copy(0.20f))))
+    this.shadow(6.dp, shape, clip = false, ambientColor = Color(0x33000000), spotColor = Color(0x40000000))
+        .clip(shape)
+        .background(Brush.linearGradient(listOf(Color.White.copy(0.30f), Color.White.copy(0.08f), Color.White.copy(0.16f))))
         .background(
             Brush.horizontalGradient(
-                0f to Color(0x55FFBE96), 0.22f to Color.Transparent,
-                0.78f to Color.Transparent, 1f to Color(0x4496B4FF)
+                0f to Color(0x44FFBE96), 0.22f to Color.Transparent,
+                0.78f to Color.Transparent, 1f to Color(0x3896B4FF)
             )
         )
+        .drawBehind {
+            val cx = size.width * (0.5f + GlassTilt.x * 0.7f)
+            val w = size.width * 0.45f
+            drawRect(
+                Brush.linearGradient(
+                    colors = listOf(Color.Transparent, Color.White.copy(0.20f), Color.Transparent),
+                    start = Offset(cx - w, 0f), end = Offset(cx + w, size.height)
+                )
+            )
+        }
         .border(
             1.dp,
-            Brush.verticalGradient(listOf(Color.White.copy(0.75f), Color.White.copy(0.10f), Color.White.copy(0.32f))),
+            Brush.verticalGradient(listOf(Color.White.copy(0.55f), Color.White.copy(0.12f), Color.White.copy(0.30f))),
             shape
         )
 
 // ================= IKON =================
 
-enum class Ic { BOLT, LIVE, TIMER, EXPOSURE, ASPECT, UP, DOWN, FLIP, SUN }
+enum class Ic { BOLT, LIVE, TIMER, EXPOSURE, ASPECT, UP, DOWN, FLIP, SUN, STAB }
 
 @Composable
 fun Icon24(kind: Ic, color: Color = Color.White, size: Dp = 22.dp) {
@@ -148,6 +183,10 @@ fun Icon24(kind: Ic, color: Color = Color.White, size: Dp = 22.dp) {
                 line(12f, 2f, 12f, 5f); line(12f, 19f, 12f, 22f); line(2f, 12f, 5f, 12f); line(19f, 12f, 22f, 12f)
                 line(5f, 5f, 7f, 7f); line(17f, 17f, 19f, 19f); line(19f, 5f, 17f, 7f); line(7f, 17f, 5f, 19f)
             }
+            Ic.STAB -> {
+                drawRoundRect(color, p(3.5f, 5.5f), Size(17f * s, 13f * s), CornerRadius(3f * s), style = st)
+                line(8f, 10.5f, 16f, 10.5f); line(9.5f, 14f, 14.5f, 14f)
+            }
         }
     }
 }
@@ -161,20 +200,33 @@ private fun nextFlash(f: FlashMode) = FlashMode.values()[(f.ordinal + 1) % 3]
 fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val level = remember { LevelSensor(ctx) }
     var showSettings by remember { mutableStateOf(false) }
     var showGallery by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var showExp by remember { mutableStateOf(false) }
     var focusPt by remember { mutableStateOf<Offset?>(null) }
+    var focusKey by remember { mutableIntStateOf(0) }
 
     DisposableEffect(engine.softwareStabActive) {
         if (engine.softwareStabActive && gyro.available) gyro.start()
         onDispose { gyro.stop() }
     }
-    LaunchedEffect(focusPt) { if (focusPt != null) { delay(900); focusPt = null } }
+    DisposableEffect(Unit) { level.start(); onDispose { level.stop() } }
+    LaunchedEffect(focusPt, focusKey) { if (focusPt != null) { delay(2400); focusPt = null } }
     LaunchedEffect(engine.message) {
         engine.message?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show(); engine.message = null }
     }
+    // peringatan bila stabilizer diminta tetapi tidak terpasang pada sesi kamera
+    LaunchedEffect(engine.bindCount, engine.stabOn) {
+        if (engine.stabOn && !engine.softwareStabActive) {
+            delay(2500)
+            if (!engine.stabActive) Toast.makeText(ctx, "Stabilizer belum terpasang. " + engine.stabHint(), Toast.LENGTH_LONG).show()
+        }
+    }
+    val isLevel by remember { derivedStateOf { engine.levelOn && abs(level.roll) < 1f && abs(GlassTilt.y) < 0.85f } }
+    LaunchedEffect(isLevel) { if (isLevel) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
 
@@ -194,20 +246,19 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
                     if (engine.facing == CameraSelector.LENS_FACING_FRONT && !engine.mirrorFront) scaleX = -sc
                 }
             )
+            if (engine.grid) GridOverlay()
+            if (engine.levelOn) LevelOverlay({ level.roll }, isLevel)
             Box(
                 Modifier.fillMaxSize()
-                    .pointerInput(Unit) { detectTapGestures { o -> focusPt = o; menuOpen = false; engine.focus(o.x, o.y) } }
+                    .pointerInput(Unit) { detectTapGestures { o -> focusPt = o; focusKey++; menuOpen = false; engine.focus(o.x, o.y) } }
                     .pointerInput(Unit) { detectTransformGestures { _, _, z, _ -> if (z != 1f) engine.pinch(z) } }
             )
-            if (engine.grid) GridOverlay()
             focusPt?.let { p ->
                 Box(
                     Modifier.offset { IntOffset((p.x - 38.dp.toPx()).roundToInt(), (p.y - 38.dp.toPx()).roundToInt()) }
                         .size(76.dp).border(1.5.dp, Yellow, RoundedCornerShape(4.dp))
                 )
-                Box(Modifier.offset { IntOffset((p.x + 46.dp.toPx()).roundToInt(), (p.y - 36.dp.toPx()).roundToInt()) }) {
-                    Icon24(Ic.SUN, Yellow)
-                }
+                ExposureSlider(engine, p, onTouch = { focusKey++ })
             }
             if (engine.countdown > 0)
                 Text("${engine.countdown}", color = Color.White, fontSize = 96.sp,
@@ -221,15 +272,28 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
             .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xC7080614)))))
 
         // ===== bar atas + menu pop-out =====
-        Column(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(horizontal = 20.dp, vertical = 8.dp)) {
+        Column(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(46.dp).glass(CircleShape).clickable { engine.flash = nextFlash(engine.flash) },
                     contentAlignment = Alignment.Center) {
                     Icon24(Ic.BOLT, if (engine.flash != FlashMode.OFF) Yellow else Color.White)
                 }
-                Box(Modifier.width(64.dp).height(40.dp).glass(RoundedCornerShape(20.dp)).clickable { menuOpen = !menuOpen },
+                Box(Modifier.width(56.dp).height(40.dp).glass(RoundedCornerShape(20.dp)).clickable { menuOpen = !menuOpen },
                     contentAlignment = Alignment.Center) {
                     Icon24(if (menuOpen) Ic.UP else Ic.DOWN)
+                }
+                // lencana resolusi + stabilizer
+                val stabLit = engine.stabOn && (engine.stabActive || engine.softwareStabActive)
+                Row(
+                    Modifier.height(40.dp).glass(RoundedCornerShape(20.dp)).clickable { engine.stabOn = !engine.stabOn; engine.bind() }
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        listOf("720p", "1080p", "4K")[engine.videoQuality] + " • ${engine.videoFps}fps",
+                        color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                    )
+                    Icon24(Ic.STAB, if (stabLit) Yellow.copy(0.9f) else Color.White.copy(0.45f), 20.dp)
                 }
                 Box(Modifier.size(46.dp).glass(CircleShape).clickable { engine.live = !engine.live; engine.save() },
                     contentAlignment = Alignment.Center) {
@@ -240,44 +304,50 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
                 Text("● REC", color = Color(0xFFFF3B30), fontWeight = FontWeight.Bold, fontSize = 13.sp,
                     modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp).glass(CircleShape)
                         .padding(horizontal = 12.dp, vertical = 4.dp))
-            if (menuOpen) {
-                Spacer(Modifier.height(12.dp))
-                Column(
-                    Modifier.fillMaxWidth().glass(RoundedCornerShape(30.dp)).padding(horizontal = 8.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(Modifier.fillMaxWidth()) {
-                        MenuItem(Modifier.weight(1f), Ic.BOLT, "Flash", flashLabel(engine.flash), engine.flash != FlashMode.OFF) {
-                            engine.flash = nextFlash(engine.flash)
+            AnimatedVisibility(
+                visible = menuOpen,
+                enter = fadeIn(ios()) + scaleIn(ios(), initialScale = 0.88f, transformOrigin = TransformOrigin(0.5f, 0f)),
+                exit = fadeOut(ios()) + scaleOut(ios(), targetScale = 0.9f, transformOrigin = TransformOrigin(0.5f, 0f))
+            ) {
+                Column {
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        Modifier.fillMaxWidth().glass(RoundedCornerShape(30.dp)).padding(horizontal = 8.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth()) {
+                            MenuItem(Modifier.weight(1f), Ic.BOLT, "Flash", flashLabel(engine.flash), engine.flash != FlashMode.OFF) {
+                                engine.flash = nextFlash(engine.flash)
+                            }
+                            MenuItem(Modifier.weight(1f), Ic.LIVE, "Live", if (engine.live) "Aktif" else "Mati", engine.live) {
+                                engine.live = !engine.live; engine.save()
+                            }
+                            MenuItem(Modifier.weight(1f), Ic.TIMER, "Timer", if (engine.timer == 0) "Mati" else "${engine.timer} dtk", engine.timer != 0) {
+                                engine.timer = when (engine.timer) { 0 -> 3; 3 -> 10; else -> 0 }; engine.save()
+                            }
+                            MenuItem(Modifier.weight(1f), Ic.EXPOSURE, "Eksposur", engine.expLabel(), engine.exposureIndex != 0 || showExp) {
+                                showExp = !showExp
+                            }
+                            MenuItem(Modifier.weight(1f), Ic.ASPECT, "Rasio", engine.ratio.label, false) {
+                                engine.ratio = Ratio.values()[(engine.ratio.ordinal + 1) % Ratio.values().size]; engine.bind()
+                            }
                         }
-                        MenuItem(Modifier.weight(1f), Ic.LIVE, "Live", if (engine.live) "Aktif" else "Mati", engine.live) {
-                            engine.live = !engine.live; engine.save()
+                        if (showExp) {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(44.dp).glass(CircleShape).clickable { engine.setExposure(engine.exposureIndex - 1) },
+                                    contentAlignment = Alignment.Center) { Text("−", color = Color.White, fontSize = 22.sp) }
+                                Text(engine.expLabel() + " EV", color = Yellow, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Box(Modifier.size(44.dp).glass(CircleShape).clickable { engine.setExposure(engine.exposureIndex + 1) },
+                                    contentAlignment = Alignment.Center) { Text("+", color = Color.White, fontSize = 22.sp) }
+                                Text("Reset", color = Color.White.copy(0.8f), fontSize = 13.sp,
+                                    modifier = Modifier.clickable { engine.setExposure(0) }.padding(8.dp))
+                            }
                         }
-                        MenuItem(Modifier.weight(1f), Ic.TIMER, "Timer", if (engine.timer == 0) "Mati" else "${engine.timer} dtk", engine.timer != 0) {
-                            engine.timer = when (engine.timer) { 0 -> 3; 3 -> 10; else -> 0 }; engine.save()
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PillBtn(engine.stabLabel, engine.stabOn, Modifier.weight(1f)) { engine.stabOn = !engine.stabOn; engine.bind() }
+                            PillBtn("Setelan", false, Modifier.weight(1f)) { showSettings = true; menuOpen = false }
                         }
-                        MenuItem(Modifier.weight(1f), Ic.EXPOSURE, "Eksposur", engine.expLabel(), engine.exposureIndex != 0 || showExp) {
-                            showExp = !showExp
-                        }
-                        MenuItem(Modifier.weight(1f), Ic.ASPECT, "Rasio", engine.ratio.label, false) {
-                            engine.ratio = Ratio.values()[(engine.ratio.ordinal + 1) % Ratio.values().size]; engine.bind()
-                        }
-                    }
-                    if (showExp) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(44.dp).glass(CircleShape).clickable { engine.setExposure(engine.exposureIndex - 1) },
-                                contentAlignment = Alignment.Center) { Text("−", color = Color.White, fontSize = 22.sp) }
-                            Text(engine.expLabel() + " EV", color = Yellow, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            Box(Modifier.size(44.dp).glass(CircleShape).clickable { engine.setExposure(engine.exposureIndex + 1) },
-                                contentAlignment = Alignment.Center) { Text("+", color = Color.White, fontSize = 22.sp) }
-                            Text("Reset", color = Color.White.copy(0.8f), fontSize = 13.sp,
-                                modifier = Modifier.clickable { engine.setExposure(0) }.padding(8.dp))
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PillBtn(engine.stabLabel, engine.stabOn, Modifier.weight(1f)) { engine.stabOn = !engine.stabOn; engine.bind() }
-                        PillBtn("Setelan", false, Modifier.weight(1f)) { showSettings = true; menuOpen = false }
                     }
                 }
             }
@@ -288,13 +358,17 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
             Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            ZoomChips(engine)
+            ZoomChips(engine) { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
             Row(Modifier.padding(vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(Mode.CINEMATIC to "SINEMATIK", Mode.VIDEO to "VIDEO", Mode.PHOTO to "FOTO").forEach { (m, label) ->
-                    Box(Modifier.defaultMinSize(minWidth = 72.dp).height(44.dp).clickable { engine.selectMode(m) },
-                        contentAlignment = Alignment.Center) {
-                        Text(label, color = if (engine.mode == m) Yellow else Color.White.copy(0.78f),
-                            fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+                    val sel = engine.mode == m
+                    val sc by animateFloatAsState(if (sel) 1.1f else 0.92f, ios(), label = "mode")
+                    Box(Modifier.defaultMinSize(minWidth = 72.dp).height(44.dp).clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); engine.selectMode(m)
+                    }, contentAlignment = Alignment.Center) {
+                        Text(label, color = if (sel) Yellow else Color.White.copy(0.78f),
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp,
+                            modifier = Modifier.graphicsLayer { scaleX = sc; scaleY = sc })
                     }
                 }
             }
@@ -304,7 +378,10 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Thumb(engine.lastUri) { showGallery = true }
-                Shutter(engine) { scope.launch { engine.shutter() } }
+                Shutter(engine) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    scope.launch { engine.shutter() }
+                }
                 Box(Modifier.size(56.dp).glass(CircleShape).clickable { engine.flip() }, contentAlignment = Alignment.Center) {
                     Icon24(Ic.FLIP)
                 }
@@ -317,6 +394,52 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
             engine.save(); showSettings = false
         }
         if (showGallery) GalleryScreen { showGallery = false }
+    }
+}
+
+@Composable
+private fun ExposureSlider(engine: CameraEngine, p: Offset, onTouch: () -> Unit) {
+    val h = 112.dp
+    var acc by remember { mutableStateOf(0f) }
+    Box(
+        Modifier.offset { IntOffset((p.x + 50.dp.toPx()).roundToInt(), (p.y - h.toPx() / 2).roundToInt()) }
+            .width(32.dp).height(h)
+            .pointerInput(Unit) {
+                detectVerticalDragGestures { change, dy ->
+                    change.consume(); onTouch()
+                    acc -= dy
+                    if (abs(acc) > 14.dp.toPx()) {
+                        engine.setExposure(engine.exposureIndex + if (acc > 0) 1 else -1); acc = 0f
+                    }
+                }
+            }
+    ) {
+        Box(Modifier.align(Alignment.TopCenter).width(2.dp).height(h).background(Yellow.copy(0.55f)))
+        val frac = if (engine.expMax > engine.expMin)
+            (engine.expMax - engine.exposureIndex).toFloat() / (engine.expMax - engine.expMin) else 0.5f
+        Box(Modifier.align(Alignment.TopCenter).offset(y = (h - 24.dp) * frac).background(Color(0x66000000), CircleShape)) {
+            Icon24(Ic.SUN, Yellow, 24.dp)
+        }
+    }
+}
+
+@Composable
+private fun LevelOverlay(rollProvider: () -> Float, isLevel: Boolean) {
+    Canvas(Modifier.fillMaxSize()) {
+        val roll = rollProvider()
+        if (abs(roll) > 25f || abs(GlassTilt.y) > 0.85f) return@Canvas
+        val c = Offset(size.width / 2, size.height / 2)
+        val half = 110.dp.toPx(); val inner = 70.dp.toPx(); val sw = 2.dp.toPx()
+        if (isLevel) {
+            drawLine(Yellow, Offset(c.x - half, c.y), Offset(c.x + half, c.y), sw, StrokeCap.Round)
+        } else {
+            val w = Color.White.copy(0.75f)
+            drawLine(w, Offset(c.x - half, c.y), Offset(c.x - inner, c.y), sw, StrokeCap.Round)
+            drawLine(w, Offset(c.x + inner, c.y), Offset(c.x + half, c.y), sw, StrokeCap.Round)
+            rotate(-roll, c) {
+                drawLine(w, Offset(c.x - 28.dp.toPx(), c.y), Offset(c.x + 28.dp.toPx(), c.y), sw, StrokeCap.Round)
+            }
+        }
     }
 }
 
@@ -345,10 +468,12 @@ private fun PillBtn(text: String, active: Boolean, modifier: Modifier, onClick: 
 private data class Chip(val label: String, val z: Float, val camId: String?, val key: Float)
 
 @Composable
-private fun ZoomChips(engine: CameraEngine) {
+private fun ZoomChips(engine: CameraEngine, onTick: () -> Unit) {
     val scope = rememberCoroutineScope()
     val chips = buildList<Chip> {
         if (engine.defMinZ < 0.95f) add(Chip(fmt(engine.defMinZ), engine.defMinZ, null, engine.defMinZ))
+        else if (engine.ultraId != null && engine.customLenses.none { it.id == engine.ultraId })
+            add(Chip(fmt(engine.ultraRatio), 1f, engine.ultraId, engine.ultraRatio))
         add(Chip("1×", 1f, null, 1f))
         val t = engine.teleRatio
         if (t != null && engine.defMaxZ >= t) add(Chip(fmt(t) + "×", t, null, t))
@@ -369,11 +494,12 @@ private fun ZoomChips(engine: CameraEngine) {
     ) {
         chips.forEach { c ->
             val sel = c == selected
-            val sz by animateFloatAsState(if (sel) 52f else 44f, label = "chip")
+            val sz by animateFloatAsState(if (sel) 52f else 44f, ios(), label = "chip")
             Box(
                 Modifier.size(sz.dp).clip(CircleShape)
                     .background(if (sel) Color(0x80100A1E) else Color.Transparent)
                     .clickable {
+                        onTick()
                         scope.launch {
                             if (c.camId != null) {
                                 if (engine.activeCamId != c.camId) engine.useCamera(c.camId)
@@ -403,17 +529,24 @@ private fun fmt(v: Float): String {
 @Composable
 private fun Shutter(engine: CameraEngine, onClick: () -> Unit) {
     val video = engine.mode == Mode.VIDEO
-    Box(Modifier.size(88.dp).glass(CircleShape).clickable { onClick() }, contentAlignment = Alignment.Center) {
-        if (engine.recordingNow) {
-            Box(Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFFF3B30)))
-        } else {
-            Box(
-                Modifier.size(68.dp).clip(CircleShape).background(
-                    if (video) Brush.radialGradient(listOf(Color(0xFFFF6B60), Color(0xFFFF3B30), Color(0xFFD62B20)))
-                    else Brush.radialGradient(listOf(Color.White, Color(0xFFF2F2F6), Color(0xFFD9D9E3)))
-                )
+    val rec = engine.recordingNow
+    var pressed by remember { mutableStateOf(false) }
+    val press by animateFloatAsState(if (pressed) 0.92f else 1f, ios(), label = "press")
+    val inner by animateDpAsState(if (rec) 32.dp else 68.dp, ios(), label = "inner")
+    val corner by animateDpAsState(if (rec) 9.dp else 34.dp, ios(), label = "corner")
+    Box(
+        Modifier.size(88.dp).graphicsLayer { scaleX = press; scaleY = press }.glass(CircleShape)
+            .pointerInput(Unit) {
+                detectTapGestures(onPress = { pressed = true; tryAwaitRelease(); pressed = false }, onTap = { onClick() })
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            Modifier.size(inner).clip(RoundedCornerShape(corner)).background(
+                if (video || rec) Brush.radialGradient(listOf(Color(0xFFFF6B60), Color(0xFFFF3B30), Color(0xFFD62B20)))
+                else Brush.radialGradient(listOf(Color.White, Color(0xFFF2F2F6), Color(0xFFD9D9E3)))
             )
-        }
+        )
     }
 }
 
@@ -437,10 +570,10 @@ private fun Thumb(uri: Uri?, onClick: () -> Unit) {
 @Composable
 private fun GridOverlay() {
     Canvas(Modifier.fillMaxSize()) {
-        val c = Color.White.copy(0.45f)
+        val c = Color.White.copy(0.28f)
         for (i in 1..2) {
-            drawLine(c, Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height), 1.5f)
-            drawLine(c, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3), 1.5f)
+            drawLine(c, Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height), 1f)
+            drawLine(c, Offset(0f, size.height * i / 3), Offset(size.width, size.height * i / 3), 1f)
         }
     }
 }
@@ -462,7 +595,8 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            ToggleRow("Grid", engine.grid) { engine.grid = it }
+            ToggleRow("Grid 3×3", engine.grid) { engine.grid = it }
+            ToggleRow("Level horizon", engine.levelOn) { engine.levelOn = it }
             ToggleRow("Cerminkan kamera depan", engine.mirrorFront) { engine.mirrorFront = it }
             ChoiceRow("Timer", if (engine.timer == 0) "Mati" else "${engine.timer} dtk") {
                 engine.timer = when (engine.timer) { 0 -> 3; 3 -> 10; else -> 0 }
@@ -472,6 +606,9 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             }
             ChoiceRow("Kualitas video", listOf("HD 720p", "FHD 1080p", "4K")[engine.videoQuality]) {
                 engine.videoQuality = (engine.videoQuality + 1) % 3; engine.bind()
+            }
+            ChoiceRow("Frame rate video", "${engine.videoFps} fps") {
+                engine.videoFps = if (engine.videoFps == 30) 60 else 30; engine.bind()
             }
             ChoiceRow("Kecepatan kedip flash", listOf("Pelan", "Sedang", "Cepat")[engine.flashSpeed]) {
                 engine.flashSpeed = (engine.flashSpeed + 1) % 3
@@ -488,7 +625,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
                     engine.stabModes.joinToString(",").ifEmpty { "-" },
                 color = Color.White.copy(0.6f), fontSize = 12.sp
             )
-            Text("Aktif di kamera: ${engine.stabDiag}", color = Color.White.copy(0.6f), fontSize = 12.sp)
+            Text("Aktif di kamera: ${engine.stabDiag} · terpasang: ${if (engine.stabActive) "ya" else "belum"}", color = Color.White.copy(0.6f), fontSize = 12.sp)
             Text(
                 "EIS video terlihat saat merekam. \"EIS preview\" (Android 13+) menstabilkan tampilan kamera. " +
                     "Nilai EIS=2 berarti preview stabilization aktif.",
@@ -502,7 +639,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
                 "Bokeh sinematik: " + if (engine.bokehAvailable) "didukung" else "tidak didukung HP ini",
                 color = Color.White.copy(0.6f), fontSize = 12.sp
             )
-            Text("uiCam beta v0.1.2", color = Color.White.copy(0.4f), fontSize = 12.sp)
+            Text("uiCam beta v0.1.3", color = Color.White.copy(0.4f), fontSize = 12.sp)
         }
     }
 }
@@ -518,6 +655,14 @@ private fun LensManager(engine: CameraEngine) {
     var idIn by remember { mutableStateOf("") }
     var labIn by remember { mutableStateOf("") }
 
+    Text(
+        "Ultrawide: " + when {
+            engine.defMinZ < 0.95f -> "lewat zoom ${engine.defMinZ}×"
+            engine.ultraId != null -> "lewat Camera ID ${engine.ultraId}"
+            else -> "tidak ditemukan sebagai kamera yang bisa dibuka aplikasi"
+        },
+        color = Color.White.copy(0.7f), fontSize = 12.sp
+    )
     Text(
         "Daftar kamera yang dibuka sistem Android. Ketuk \"+ Tambah\" untuk membuat tombol lensa baru, " +
             "atau isi ID dan label sendiri.",
