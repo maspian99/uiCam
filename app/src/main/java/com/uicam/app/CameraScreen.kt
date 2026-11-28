@@ -163,7 +163,7 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
                         label,
                         color = if (engine.mode == m) Yellow else Color.White.copy(0.85f),
                         fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable { engine.setMode(m) }.padding(horizontal = 14.dp, vertical = 8.dp)
+                        modifier = Modifier.clickable { engine.selectMode(m) }.padding(horizontal = 14.dp, vertical = 8.dp)
                     )
                 }
             }
