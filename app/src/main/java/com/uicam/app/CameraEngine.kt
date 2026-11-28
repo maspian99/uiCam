@@ -222,7 +222,7 @@ class CameraEngine(private val ctx: Context) {
         bind()
     }
 
-    fun setMode(m: Mode) {
+    fun selectMode(m: Mode) {
         if (recordingNow || m == mode) return
         val rebind = (m == Mode.CINEMATIC) || (mode == Mode.CINEMATIC)
         mode = m
