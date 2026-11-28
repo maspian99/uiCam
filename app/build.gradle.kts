@@ -11,8 +11,8 @@ android {
         applicationId = "com.uicam.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "beta v0.1"
+        versionCode = 2
+        versionName = "beta v0.1.1"
     }
     buildTypes {
         release { isMinifyEnabled = false }
@@ -35,6 +35,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     val camerax = "1.3.4"
     implementation("androidx.camera:camera-core:$camerax")

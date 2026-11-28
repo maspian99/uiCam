@@ -7,12 +7,20 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
+import android.util.Rational
+import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -22,6 +30,9 @@ import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -40,6 +51,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -55,6 +67,17 @@ import kotlin.math.roundToInt
 enum class Mode { CINEMATIC, VIDEO, PHOTO }
 enum class FlashMode { OFF, AUTO, ON }
 
+enum class Ratio(val label: String, val w: Int, val h: Int) {
+    FULL("Penuh", 0, 0), R9_16("9:16", 9, 16), R3_4("4:3", 3, 4), R1_1("1:1", 1, 1), R2_3("3:2", 2, 3)
+}
+
+enum class StabMode(val label: String) {
+    AUTO("Otomatis"), EIS("EIS video"), PREVIEW("EIS preview"), OIS("OIS saja"), SOFTWARE("Software gyro")
+}
+
+data class CustomLens(val label: String, val id: String, val front: Boolean)
+data class CamRow(val id: String, val back: Boolean, val mm: Int?, val physical: String)
+
 class CameraEngine(private val ctx: Context) {
 
     val previewView = PreviewView(ctx).apply {
@@ -62,6 +85,8 @@ class CameraEngine(private val ctx: Context) {
         scaleType = PreviewView.ScaleType.FILL_CENTER
     }
     private val main = ContextCompat.getMainExecutor(ctx)
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs = ctx.getSharedPreferences("uicam", Context.MODE_PRIVATE)
 
     private var provider: ProcessCameraProvider? = null
     private var extMgr: ExtensionsManager? = null
@@ -73,34 +98,74 @@ class CameraEngine(private val ctx: Context) {
 
     // ---------- state UI ----------
     var facing by mutableIntStateOf(CameraSelector.LENS_FACING_BACK)
+    var activeCamId by mutableStateOf<String?>(null)     // Camera ID manual (lensa tambahan)
     var mode by mutableStateOf(Mode.PHOTO)
     var flash by mutableStateOf(FlashMode.OFF)
     var live by mutableStateOf(false)
     var stabOn by mutableStateOf(false)
+    var stabMode by mutableStateOf(StabMode.AUTO)
     var grid by mutableStateOf(false)
-    var timer by mutableIntStateOf(0)            // 0 / 3 / 10 detik
-    var ratio43 by mutableStateOf(true)
+    var timer by mutableIntStateOf(0)
+    var ratio by mutableStateOf(Ratio.R3_4)
     var mirrorFront by mutableStateOf(true)
-    var videoQuality by mutableIntStateOf(1)     // 0=HD 1=FHD 2=4K
+    var videoQuality by mutableIntStateOf(1)
+    var flashSpeed by mutableIntStateOf(1)               // 0 pelan, 1 sedang, 2 cepat
     var zoom by mutableFloatStateOf(1f)
     var minZ by mutableFloatStateOf(1f)
     var maxZ by mutableFloatStateOf(1f)
+    var defMinZ by mutableFloatStateOf(1f)               // rentang zoom kamera utama
+    var defMaxZ by mutableFloatStateOf(1f)
     var countdown by mutableIntStateOf(0)
     var screenFlash by mutableStateOf(false)
     var recordingNow by mutableStateOf(false)
     var lastUri by mutableStateOf<Uri?>(null)
     var message by mutableStateOf<String?>(null)
+    val customLenses = mutableStateListOf<CustomLens>()
 
     // ---------- kemampuan HP ----------
     var hasOis by mutableStateOf(false)
     var hasEis by mutableStateOf(false)
     var hasFlash by mutableStateOf(false)
+    var stabModes by mutableStateOf<List<Int>>(emptyList())
+    var stabDiag by mutableStateOf("-")
     var teleRatio by mutableStateOf<Float?>(null)
     var bokehAvailable by mutableStateOf(false)
 
     val hardwareStab get() = hasOis || hasEis
     val stabLabel get() = if (hardwareStab) "Stabilizer+" else "Stabilizer"
-    val softwareStabActive get() = stabOn && !hardwareStab
+    val softwareStabActive
+        get() = stabOn && (stabMode == StabMode.SOFTWARE || (stabMode == StabMode.AUTO && !hardwareStab))
+
+    init { load() }
+
+    // ---------- simpan / muat setelan ----------
+    private fun load() {
+        ratio = Ratio.values().getOrElse(prefs.getInt("ratio", 2)) { Ratio.R3_4 }
+        stabMode = StabMode.values().getOrElse(prefs.getInt("stabMode", 0)) { StabMode.AUTO }
+        stabOn = prefs.getBoolean("stabOn", false)
+        grid = prefs.getBoolean("grid", false)
+        mirrorFront = prefs.getBoolean("mirror", true)
+        timer = prefs.getInt("timer", 0)
+        videoQuality = prefs.getInt("vq", 1)
+        flashSpeed = prefs.getInt("flashSpeed", 1)
+        live = prefs.getBoolean("live", false)
+        prefs.getString("lenses", "")?.split(";")?.filter { it.isNotBlank() }?.forEach {
+            val p = it.split("|")
+            if (p.size == 3) customLenses.add(CustomLens(p[0], p[1], p[2] == "F"))
+        }
+    }
+
+    fun save() {
+        prefs.edit()
+            .putInt("ratio", ratio.ordinal).putInt("stabMode", stabMode.ordinal)
+            .putBoolean("stabOn", stabOn).putBoolean("grid", grid).putBoolean("mirror", mirrorFront)
+            .putInt("timer", timer).putInt("vq", videoQuality).putInt("flashSpeed", flashSpeed)
+            .putBoolean("live", live)
+            .putString("lenses", customLenses.joinToString(";") {
+                "${it.label}|${it.id}|${if (it.front) "F" else "B"}"
+            })
+            .apply()
+    }
 
     fun start(o: LifecycleOwner) {
         owner = o
@@ -119,30 +184,47 @@ class CameraEngine(private val ctx: Context) {
         }, main)
     }
 
-    // ---------- deteksi OIS / EIS / flash / tele ----------
+    // ---------- info kamera ----------
+    private fun eqMm(c: CameraCharacteristics): Int? {
+        val fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val w = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
+        return if (fl != null && w != null && w > 0f) (fl * 36f / w).roundToInt() else null
+    }
+
+    fun cameraRows(): List<CamRow> {
+        val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        return cm.cameraIdList.mapNotNull { id ->
+            try {
+                val c = cm.getCameraCharacteristics(id)
+                val f = c.get(CameraCharacteristics.LENS_FACING)
+                if (f == CameraCharacteristics.LENS_FACING_EXTERNAL) null
+                else CamRow(
+                    id, f == CameraCharacteristics.LENS_FACING_BACK, eqMm(c),
+                    if (Build.VERSION.SDK_INT >= 28) c.physicalCameraIds.joinToString(",") else ""
+                )
+            } catch (e: Exception) { null }
+        }
+    }
+
     private fun detect() {
         val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val want = if (facing == CameraSelector.LENS_FACING_BACK)
             CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
-        val id = cm.cameraIdList.firstOrNull {
+        val defId = cm.cameraIdList.firstOrNull {
             cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want
         } ?: return
+        val id = activeCamId ?: defId
         val ch = cm.getCameraCharacteristics(id)
-        hasOis = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-            ?.contains(1) == true
-        hasEis = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-            ?.contains(1) == true
-        hasFlash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        stabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList() ?: emptyList()
+        hasEis = 1 in stabModes
+        hasOis = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(1) == true
+        hasFlash = cm.getCameraCharacteristics(defId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
         teleRatio = null
         if (want == CameraCharacteristics.LENS_FACING_BACK && Build.VERSION.SDK_INT >= 28) {
             try {
-                val eq = ch.physicalCameraIds.mapNotNull { pid ->
-                    val c = cm.getCameraCharacteristics(pid)
-                    val fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-                    val w = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
-                    if (fl != null && w != null && w > 0f) fl * 36f / w else null
-                }
+                val dch = cm.getCameraCharacteristics(defId)
+                val eq = dch.physicalCameraIds.mapNotNull { pid -> eqMm(cm.getCameraCharacteristics(pid))?.toFloat() }
                 if (eq.size >= 2) {
                     val mainEq = eq.filter { it in 20f..35f }.minOrNull() ?: eq.sorted()[eq.size / 2]
                     val t = eq.max() / mainEq
@@ -152,73 +234,143 @@ class CameraEngine(private val ctx: Context) {
         }
     }
 
+    // ---------- stabilizer ----------
+    private val diagCb = object : CameraCaptureSession.CaptureCallback() {
+        private var n = 0
+        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            if (++n % 20 != 0) return
+            val e = res.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+            val o = res.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+            val t = "EIS=${e ?: "-"} OIS=${o ?: "-"}"
+            if (t != stabDiag) handler.post { stabDiag = t }
+        }
+    }
+
+    private fun applyStab(pb: Preview.Builder) {
+        val ext = Camera2Interop.Extender(pb)
+        ext.setSessionCaptureCallback(diagCb)
+        if (!stabOn) return
+        var eis: Int? = null
+        var ois = false
+        when (stabMode) {
+            StabMode.AUTO -> if (hardwareStab) {
+                eis = if (Build.VERSION.SDK_INT >= 33 && 2 in stabModes) 2 else if (hasEis) 1 else null
+                ois = hasOis
+            }
+            StabMode.EIS -> { eis = 1; ois = hasOis }
+            StabMode.PREVIEW -> { eis = 2; ois = hasOis }
+            StabMode.OIS -> ois = true
+            StabMode.SOFTWARE -> {}
+        }
+        eis?.let { ext.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, it) }
+        if (ois) ext.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, 1)
+    }
+
     // ---------- bind kamera ----------
+    private fun selector(): CameraSelector {
+        val b = CameraSelector.Builder().requireLensFacing(facing)
+        activeCamId?.let { id ->
+            b.addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }
+        }
+        return b.build()
+    }
+
+    private fun viewPort(): ViewPort {
+        val rot = previewView.display?.rotation ?: Surface.ROTATION_0
+        val r = if (ratio == Ratio.FULL) {
+            val w = previewView.width
+            val h = previewView.height
+            if (w > 0 && h > 0) Rational(w, h) else Rational(9, 16)
+        } else Rational(ratio.w, ratio.h)
+        return ViewPort.Builder(r, rot).setScaleType(ViewPort.FILL_CENTER).build()
+    }
+
+    private fun bindGroup(
+        p: ProcessCameraProvider, o: LifecycleOwner, s: CameraSelector, vp: ViewPort, vararg uc: UseCase
+    ): Camera {
+        val g = UseCaseGroup.Builder().setViewPort(vp)
+        uc.forEach { g.addUseCase(it) }
+        return p.bindToLifecycle(o, s, g.build())
+    }
+
     fun bind() {
         val p = provider ?: return
         val o = owner ?: return
+        save()
         detect()
         p.unbindAll()
 
-        val base = CameraSelector.Builder().requireLensFacing(facing).build()
-        val ar = if (ratio43) AspectRatio.RATIO_4_3 else AspectRatio.RATIO_16_9
+        val sel = selector()
+        val sensorAr = if (ratio == Ratio.R9_16 || ratio == Ratio.FULL) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
 
-        val pb = Preview.Builder().setTargetAspectRatio(ar)
-        if (stabOn && hardwareStab) {
-            // Stabilizer+ : OIS + EIS lewat Camera2 interop
-            Camera2Interop.Extender(pb)
-                .setCaptureRequestOption(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                )
-                .setCaptureRequestOption(
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                )
-        }
+        val pb = Preview.Builder().setTargetAspectRatio(sensorAr)
+        applyStab(pb)
         val preview = pb.build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val ic = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setTargetAspectRatio(ar).build()
+            .setTargetAspectRatio(sensorAr).build()
         imageCapture = ic
         videoCapture = null
 
         val bokehSel = try {
-            extMgr?.takeIf { it.isExtensionAvailable(base, ExtensionMode.BOKEH) }
-                ?.getExtensionEnabledCameraSelector(base, ExtensionMode.BOKEH)
+            extMgr?.takeIf { it.isExtensionAvailable(sel, ExtensionMode.BOKEH) }
+                ?.getExtensionEnabledCameraSelector(sel, ExtensionMode.BOKEH)
         } catch (e: Exception) { null }
         bokehAvailable = bokehSel != null
+        val vp = viewPort()
 
         try {
             if (mode == Mode.CINEMATIC && bokehSel != null) {
-                camera = p.bindToLifecycle(o, bokehSel, preview, ic)
+                camera = bindGroup(p, o, bokehSel, vp, preview, ic)
             } else {
                 if (mode == Mode.CINEMATIC) message = "Bokeh tidak didukung di HP ini"
-                val q = when (videoQuality) {
-                    0 -> Quality.HD; 2 -> Quality.UHD; else -> Quality.FHD
-                }
+                val q = when (videoQuality) { 0 -> Quality.HD; 2 -> Quality.UHD; else -> Quality.FHD }
                 val rec = Recorder.Builder()
                     .setQualitySelector(QualitySelector.from(q, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
                     .build()
                 val vc = VideoCapture.withOutput(rec)
                 camera = try {
-                    p.bindToLifecycle(o, base, preview, ic, vc).also { videoCapture = vc }
+                    bindGroup(p, o, sel, vp, preview, ic, vc).also { videoCapture = vc }
                 } catch (e: Exception) {
                     p.unbindAll()
                     videoCapture = null
-                    p.bindToLifecycle(o, base, preview, ic)
+                    bindGroup(p, o, sel, vp, preview, ic)
                 }
             }
             camera?.cameraInfo?.zoomState?.observe(o) { zs ->
                 minZ = zs.minZoomRatio; maxZ = zs.maxZoomRatio; zoom = zs.zoomRatio
+                if (activeCamId == null) { defMinZ = zs.minZoomRatio; defMaxZ = zs.maxZoomRatio }
             }
         } catch (e: Exception) {
-            message = "Gagal membuka kamera: ${e.message}"
+            if (activeCamId != null) {
+                message = "Camera ID ${activeCamId} tidak bisa dibuka oleh sistem Android"
+                activeCamId = null
+                bind()
+            } else message = "Gagal membuka kamera: ${e.message}"
         }
+    }
+
+    fun useCamera(id: String?) { activeCamId = id; bind() }
+
+    fun addLens(label: String, id: String, front: Boolean) {
+        val l = label.replace(";", "").replace("|", "")
+        val i = id.replace(";", "").replace("|", "")
+        if (l.isBlank() || i.isBlank()) return
+        customLenses.removeAll { it.id == i && it.front == front }
+        customLenses.add(CustomLens(l, i, front))
+        save()
+    }
+
+    fun removeLens(l: CustomLens) {
+        customLenses.remove(l)
+        if (activeCamId == l.id) useCamera(null)
+        save()
     }
 
     fun flip() {
         facing = if (facing == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+        activeCamId = null
         bind()
     }
 
@@ -260,13 +412,15 @@ class CameraEngine(private val ctx: Context) {
     private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     private suspend fun blinkFlash() {
+        val on = longArrayOf(450L, 280L, 120L)[flashSpeed.coerceIn(0, 2)]
+        val off = longArrayOf(350L, 220L, 90L)[flashSpeed.coerceIn(0, 2)]
         if (facing == CameraSelector.LENS_FACING_BACK && hasFlash) {
             repeat(3) {
-                camera?.cameraControl?.enableTorch(true); delay(90)
-                camera?.cameraControl?.enableTorch(false); delay(70)
+                camera?.cameraControl?.enableTorch(true); delay(on)
+                camera?.cameraControl?.enableTorch(false); delay(off)
             }
         } else {
-            repeat(2) { screenFlash = true; delay(90); screenFlash = false; delay(70) }
+            repeat(2) { screenFlash = true; delay(on); screenFlash = false; delay(off) }
         }
     }
 
@@ -285,8 +439,8 @@ class CameraEngine(private val ctx: Context) {
         val name = (if (live) "LIVE_" else "IMG_") + stamp()
         var liveRec: Recording? = null
         if (live && videoCapture != null) {
-            liveRec = startRec(name, audio = false)
-            delay(700)   // beta v0.1: belum ada pre-roll
+            liveRec = startRec(name, audio = true)
+            delay(700)   // beta: belum ada pre-roll
         }
         val uri = takeJpeg(name)
         screenFlash = false
@@ -329,7 +483,8 @@ class CameraEngine(private val ctx: Context) {
             PackageManager.PERMISSION_GRANTED
         if (audio && micOk) pr = pr.withAudioEnabled()
         return pr.start(main) { ev ->
-            if (ev is VideoRecordEvent.Finalize && !ev.hasError()) lastUri = ev.outputResults.outputUri
+            if (ev is VideoRecordEvent.Finalize && !ev.hasError() && !name.startsWith("LIVE_"))
+                lastUri = ev.outputResults.outputUri
         }
     }
 
