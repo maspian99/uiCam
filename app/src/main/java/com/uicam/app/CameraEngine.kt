@@ -62,6 +62,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class Mode { CINEMATIC, VIDEO, PHOTO }
@@ -113,6 +114,10 @@ class CameraEngine(private val ctx: Context) {
     var zoom by mutableFloatStateOf(1f)
     var minZ by mutableFloatStateOf(1f)
     var maxZ by mutableFloatStateOf(1f)
+    var exposureIndex by mutableIntStateOf(0)
+    var expMin by mutableIntStateOf(0)
+    var expMax by mutableIntStateOf(0)
+    var expStep by mutableFloatStateOf(0f)
     var defMinZ by mutableFloatStateOf(1f)               // rentang zoom kamera utama
     var defMaxZ by mutableFloatStateOf(1f)
     var countdown by mutableIntStateOf(0)
@@ -341,6 +346,13 @@ class CameraEngine(private val ctx: Context) {
                 minZ = zs.minZoomRatio; maxZ = zs.maxZoomRatio; zoom = zs.zoomRatio
                 if (activeCamId == null) { defMinZ = zs.minZoomRatio; defMaxZ = zs.maxZoomRatio }
             }
+            camera?.cameraInfo?.exposureState?.let { es ->
+                expMin = es.exposureCompensationRange.lower
+                expMax = es.exposureCompensationRange.upper
+                expStep = es.exposureCompensationStep.toFloat()
+                if (es.isExposureCompensationSupported)
+                    camera?.cameraControl?.setExposureCompensationIndex(exposureIndex.coerceIn(expMin, expMax))
+            }
         } catch (e: Exception) {
             if (activeCamId != null) {
                 message = "Camera ID ${activeCamId} tidak bisa dibuka oleh sistem Android"
@@ -348,6 +360,16 @@ class CameraEngine(private val ctx: Context) {
                 bind()
             } else message = "Gagal membuka kamera: ${e.message}"
         }
+    }
+
+    fun setExposure(i: Int) {
+        exposureIndex = i.coerceIn(expMin, expMax)
+        try { camera?.cameraControl?.setExposureCompensationIndex(exposureIndex) } catch (_: Exception) {}
+    }
+
+    fun expLabel(): String {
+        val v = exposureIndex * expStep
+        return (if (v > 0.04f) "+" else "") + String.format(Locale.US, "%.1f", if (abs(v) < 0.04f) 0f else v)
     }
 
     fun useCamera(id: String?) { activeCamId = id; bind() }
