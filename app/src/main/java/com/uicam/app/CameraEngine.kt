@@ -47,7 +47,6 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.getValue
@@ -69,19 +68,28 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
-enum class Mode { CINEMATIC, VIDEO, PHOTO }
+enum class Mode(val label: String) {
+    SLOMO("SLO-MO"), CINEMATIC("SINEMATIK"), VIDEO("VIDEO"), PHOTO("FOTO"), PORTRAIT("POTRET");
+
+    val isVideo: Boolean get() = this == SLOMO || this == CINEMATIC || this == VIDEO
+}
+
 enum class FlashMode { OFF, AUTO, ON }
 
 enum class Ratio(val label: String, val w: Int, val h: Int) {
-    FULL("Penuh", 0, 0), R9_16("9:16", 9, 16), R3_4("4:3", 3, 4), R1_1("1:1", 1, 1), R2_3("3:2", 2, 3)
+    FULL("Penuh", 0, 0), R9_16("16:9", 9, 16), R3_4("4:3", 3, 4), R1_1("1:1", 1, 1), R2_3("3:2", 2, 3)
 }
 
+/** Tingkat stabilizer di top bar: mati / EIS hardware / Hybrid Gyro-EIS. */
+enum class StabLevel(val label: String) { OFF("Mati"), EIS("EIS"), GYRO("GYRO+") }
+
+/** Strategi hardware (lanjutan, di Setelan). */
 enum class StabMode(val label: String) {
-    AUTO("Otomatis"), EIS("EIS video"), PREVIEW("EIS preview"), OIS("OIS saja"), SOFTWARE("Software gyro")
+    AUTO("Otomatis"), EIS("EIS video"), PREVIEW("EIS preview"), OIS("OIS saja")
 }
 
 data class CustomLens(val label: String, val id: String, val front: Boolean)
-data class CamRow(val id: String, val back: Boolean, val mm: Int?, val physical: String)
+data class UltraInfo(val id: String, val openable: Boolean, val parent: String?, val ratio: Float)
 
 class CameraEngine(private val ctx: Context) {
 
@@ -103,29 +111,31 @@ class CameraEngine(private val ctx: Context) {
 
     // ---------- state UI ----------
     var facing by mutableIntStateOf(CameraSelector.LENS_FACING_BACK)
-    var activeCamId by mutableStateOf<String?>(null)     // Camera ID manual (lensa tambahan)
+    var activeCamId by mutableStateOf<String?>(null)        // Jalur B: ID kamera terpisah
+    var physicalOverride by mutableStateOf<String?>(null)   // Jalur C: physical camera di logical camera
     var mode by mutableStateOf(Mode.PHOTO)
     var flash by mutableStateOf(FlashMode.OFF)
     var live by mutableStateOf(false)
-    var stabOn by mutableStateOf(false)
+    var stabLevel by mutableStateOf(StabLevel.OFF)
     var stabMode by mutableStateOf(StabMode.AUTO)
-    var grid by mutableStateOf(false)
-    var timer by mutableIntStateOf(0)
-    var ratio by mutableStateOf(Ratio.R3_4)
-    var mirrorFront by mutableStateOf(true)
-    var videoQuality by mutableIntStateOf(1)
-    var flashSpeed by mutableIntStateOf(1)               // 0 pelan, 1 sedang, 2 cepat
+    var gyroInvert by mutableStateOf(false)
+    var grid by mutableStateOf(true)
     var levelOn by mutableStateOf(true)
+    var timer by mutableIntStateOf(0)
+    var ratio by mutableStateOf(Ratio.FULL)
+    var mirrorFront by mutableStateOf(true)
+    var videoQuality by mutableIntStateOf(1)     // 0=HD 1=FHD 2=4K
     var videoFps by mutableIntStateOf(30)
+    var flashSpeed by mutableIntStateOf(1)       // 0 pelan, 1 sedang, 2 cepat
     var zoom by mutableFloatStateOf(1f)
     var minZ by mutableFloatStateOf(1f)
     var maxZ by mutableFloatStateOf(1f)
+    var defMinZ by mutableFloatStateOf(1f)
+    var defMaxZ by mutableFloatStateOf(1f)
     var exposureIndex by mutableIntStateOf(0)
     var expMin by mutableIntStateOf(0)
     var expMax by mutableIntStateOf(0)
     var expStep by mutableFloatStateOf(0f)
-    var defMinZ by mutableFloatStateOf(1f)               // rentang zoom kamera utama
-    var defMaxZ by mutableFloatStateOf(1f)
     var countdown by mutableIntStateOf(0)
     var screenFlash by mutableStateOf(false)
     var recordingNow by mutableStateOf(false)
@@ -141,31 +151,38 @@ class CameraEngine(private val ctx: Context) {
     var stabDiag by mutableStateOf("-")
     var stabActive by mutableStateOf(false)
     var bindCount by mutableIntStateOf(0)
-    var ultraId by mutableStateOf<String?>(null)
-    var ultraRatio by mutableFloatStateOf(1f)
     var teleRatio by mutableStateOf<Float?>(null)
+    var ultra by mutableStateOf<UltraInfo?>(null)
+    var lensDump by mutableStateOf("")
     var bokehAvailable by mutableStateOf(false)
+    var liveAvailable by mutableStateOf(true)
 
     val hardwareStab get() = hasOis || hasEis
+    val stabOn get() = stabLevel != StabLevel.OFF
+    val gyroOn get() = stabLevel == StabLevel.GYRO
     val stabLabel get() = if (hardwareStab) "Stabilizer+" else "Stabilizer"
-    val softwareStabActive
-        get() = stabOn && (stabMode == StabMode.SOFTWARE || (stabMode == StabMode.AUTO && !hardwareStab))
+    val effectiveFps get() = if (mode == Mode.SLOMO) 60 else videoFps
+    val onUltra: Boolean
+        get() = physicalOverride != null ||
+            (activeCamId != null && activeCamId == ultra?.id) ||
+            (activeCamId == null && zoom < 0.95f)
 
     init { load() }
 
     // ---------- simpan / muat setelan ----------
     private fun load() {
-        ratio = Ratio.values().getOrElse(prefs.getInt("ratio", 2)) { Ratio.R3_4 }
+        ratio = Ratio.values().getOrElse(prefs.getInt("ratio", 0)) { Ratio.FULL }
         stabMode = StabMode.values().getOrElse(prefs.getInt("stabMode", 0)) { StabMode.AUTO }
-        stabOn = prefs.getBoolean("stabOn", false)
+        stabLevel = StabLevel.values().getOrElse(prefs.getInt("stabLevel", 0)) { StabLevel.OFF }
+        gyroInvert = prefs.getBoolean("gyroInvert", false)
         grid = prefs.getBoolean("grid", true)
+        levelOn = prefs.getBoolean("level", true)
         mirrorFront = prefs.getBoolean("mirror", true)
         timer = prefs.getInt("timer", 0)
         videoQuality = prefs.getInt("vq", 1)
+        videoFps = prefs.getInt("fps", 30)
         flashSpeed = prefs.getInt("flashSpeed", 1)
         live = prefs.getBoolean("live", false)
-        levelOn = prefs.getBoolean("level", true)
-        videoFps = prefs.getInt("fps", 30)
         prefs.getString("lenses", "")?.split(";")?.filter { it.isNotBlank() }?.forEach {
             val p = it.split("|")
             if (p.size == 3) customLenses.add(CustomLens(p[0], p[1], p[2] == "F"))
@@ -175,9 +192,10 @@ class CameraEngine(private val ctx: Context) {
     fun save() {
         prefs.edit()
             .putInt("ratio", ratio.ordinal).putInt("stabMode", stabMode.ordinal)
-            .putBoolean("stabOn", stabOn).putBoolean("grid", grid).putBoolean("mirror", mirrorFront)
-            .putInt("timer", timer).putInt("vq", videoQuality).putInt("flashSpeed", flashSpeed)
-            .putBoolean("live", live).putBoolean("level", levelOn).putInt("fps", videoFps)
+            .putInt("stabLevel", stabLevel.ordinal).putBoolean("gyroInvert", gyroInvert)
+            .putBoolean("grid", grid).putBoolean("level", levelOn).putBoolean("mirror", mirrorFront)
+            .putInt("timer", timer).putInt("vq", videoQuality).putInt("fps", videoFps)
+            .putInt("flashSpeed", flashSpeed).putBoolean("live", live)
             .putString("lenses", customLenses.joinToString(";") {
                 "${it.label}|${it.id}|${if (it.front) "F" else "B"}"
             })
@@ -201,26 +219,63 @@ class CameraEngine(private val ctx: Context) {
         }, main)
     }
 
-    // ---------- info kamera ----------
-    private fun eqMm(c: CameraCharacteristics): Int? {
-        val fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+    // ---------- pemindaian kamera ----------
+    private fun chars(cm: CameraManager, id: String) = cm.getCameraCharacteristics(id)
+
+    private fun focalOf(c: CameraCharacteristics): Float? =
+        c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+
+    private fun eqOf(c: CameraCharacteristics): Float? {
+        val fl = focalOf(c)
         val w = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
-        return if (fl != null && w != null && w > 0f) (fl * 36f / w).roundToInt() else null
+        return if (fl != null && w != null && w > 0f) fl * 36f / w else null
     }
 
-    fun cameraRows(): List<CamRow> {
-        val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        return cm.cameraIdList.mapNotNull { id ->
-            try {
-                val c = cm.getCameraCharacteristics(id)
-                val f = c.get(CameraCharacteristics.LENS_FACING)
-                if (f == CameraCharacteristics.LENS_FACING_EXTERNAL) null
-                else CamRow(
-                    id, f == CameraCharacteristics.LENS_FACING_BACK, eqMm(c),
-                    if (Build.VERSION.SDK_INT >= 28) c.physicalCameraIds.joinToString(",") else ""
-                )
-            } catch (e: Exception) { null }
+    private class Lens(val id: String, var openable: Boolean, var parent: String?, val focal: Float?, val eq: Float?)
+
+    /** Pindai SEMUA sensor belakang: cameraIdList + getPhysicalCameraIds(). Focal length terpendek = ultrawide. */
+    private fun scanBack(cm: CameraManager, defId: String) {
+        val map = LinkedHashMap<String, Lens>()
+        val back = cm.cameraIdList.filter {
+            try { chars(cm, it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK } catch (e: Exception) { false }
         }
+        for (id in back) {
+            val c = chars(cm, id)
+            map[id] = Lens(id, true, null, focalOf(c), eqOf(c))
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            for (id in back) {
+                try {
+                    for (pid in chars(cm, id).physicalCameraIds) {
+                        val ex = map[pid]
+                        if (ex != null) { if (pid != id) ex.parent = id }
+                        else {
+                            val c = chars(cm, pid)
+                            map[pid] = Lens(pid, false, id, focalOf(c), eqOf(c))
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        lensDump = map.values.joinToString("\n") {
+            "ID ${it.id}: ${it.focal?.let { f -> String.format(Locale.US, "%.2f", f) } ?: "?"}mm" +
+                (it.eq?.let { e -> " (eq ${e.roundToInt()}mm)" } ?: "") +
+                if (!it.openable) " [fisik di ${it.parent}]" else ""
+        }
+        val mainL = map[defId]
+        val mainFocal = mainL?.focal
+        val cand = map.values.filter { it.id != defId && it.focal != null }.minByOrNull { it.focal!! }
+        ultra = null
+        if (cand != null && (mainFocal == null || cand.focal!! < mainFocal * 0.85f)) {
+            val ce = cand.eq
+            val me = mainL?.eq
+            val r = if (ce != null && me != null) (ce / me).coerceIn(0.4f, 0.9f) else 0.6f
+            ultra = UltraInfo(cand.id, cand.openable, cand.parent, r)
+        }
+        teleRatio = null
+        val mainEq = mainL?.eq
+        val maxEq = map.values.mapNotNull { it.eq }.maxOrNull()
+        if (mainEq != null && maxEq != null && maxEq / mainEq >= 1.8f) teleRatio = ((maxEq / mainEq) * 2).roundToInt() / 2f
     }
 
     private fun detect() {
@@ -228,46 +283,16 @@ class CameraEngine(private val ctx: Context) {
         val want = if (facing == CameraSelector.LENS_FACING_BACK)
             CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
         val defId = cm.cameraIdList.firstOrNull {
-            cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want
+            chars(cm, it).get(CameraCharacteristics.LENS_FACING) == want
         } ?: return
-        val id = activeCamId ?: defId
-        val ch = cm.getCameraCharacteristics(id)
+        val ch = chars(cm, activeCamId ?: defId)
         stabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList() ?: emptyList()
         hasEis = 1 in stabModes
         hasOis = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(1) == true
-        hasFlash = cm.getCameraCharacteristics(defId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-
-        ultraId = null
-        ultraRatio = 1f
+        hasFlash = chars(cm, defId).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         if (want == CameraCharacteristics.LENS_FACING_BACK) {
-            try {
-                val mainEq = eqMm(cm.getCameraCharacteristics(defId))?.toFloat()
-                if (mainEq != null) {
-                    var bestEq = Float.MAX_VALUE
-                    for (cid in cm.cameraIdList) {
-                        if (cid == defId) continue
-                        val c = cm.getCameraCharacteristics(cid)
-                        if (c.get(CameraCharacteristics.LENS_FACING) != want) continue
-                        val eq = eqMm(c)?.toFloat() ?: continue
-                        if (eq < mainEq * 0.75f && eq < bestEq) { bestEq = eq; ultraId = cid }
-                    }
-                    if (ultraId != null) ultraRatio = bestEq / mainEq
-                }
-            } catch (_: Exception) {}
-        }
-
-        teleRatio = null
-        if (want == CameraCharacteristics.LENS_FACING_BACK && Build.VERSION.SDK_INT >= 28) {
-            try {
-                val dch = cm.getCameraCharacteristics(defId)
-                val eq = dch.physicalCameraIds.mapNotNull { pid -> eqMm(cm.getCameraCharacteristics(pid))?.toFloat() }
-                if (eq.size >= 2) {
-                    val mainEq = eq.filter { it in 20f..35f }.minOrNull() ?: eq.sorted()[eq.size / 2]
-                    val t = eq.max() / mainEq
-                    if (t >= 1.8f) teleRatio = (t * 2).roundToInt() / 2f
-                }
-            } catch (_: Exception) {}
-        }
+            try { scanBack(cm, defId) } catch (_: Exception) {}
+        } else { ultra = null; teleRatio = null; lensDump = "" }
     }
 
     // ---------- stabilizer ----------
@@ -286,29 +311,29 @@ class CameraEngine(private val ctx: Context) {
         }
     }
 
+    fun stabHint(): String = when {
+        videoQuality == 2 -> "Resolusi 4K sering membatasi EIS di hardware HP; coba FHD."
+        effectiveFps > 30 -> "Frame rate ${effectiveFps}fps bisa membatasi EIS; coba 30fps."
+        else -> "Mode ini tidak diterima kamera HP; coba mode hardware lain di Setelan."
+    }
+
+    /** Interop Camera2: EIS + OIS eksplisit. Flag CameraX diatur terpisah di bind(). */
     private fun applyStab(pb: Preview.Builder, previewStab: Boolean) {
         val ext = Camera2Interop.Extender(pb)
         ext.setSessionCaptureCallback(diagCb)
         if (!stabOn) return
-        var eis: Int? = null
-        var ois = false
-        if (previewStab) {
-            ois = hasOis   // EIS preview diatur CameraX lewat setPreviewStabilizationEnabled
-        } else when (stabMode) {
-            StabMode.AUTO -> { if (hasEis) eis = 1; ois = hasOis }
-            StabMode.EIS, StabMode.PREVIEW -> { eis = 1; ois = hasOis }
-            StabMode.OIS -> ois = true
-            StabMode.SOFTWARE -> {}
-        }
+        val forceEis = stabMode == StabMode.EIS || stabMode == StabMode.PREVIEW
+        val eis = if (!previewStab && stabMode != StabMode.OIS && (hasEis || forceEis)) 1 else null
+        val ois = hasOis || stabMode == StabMode.OIS
         eis?.let { ext.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, it) }
         if (ois) ext.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, 1)
     }
 
-    fun stabHint(): String = when {
-        videoQuality == 2 -> "Resolusi 4K sering membatasi EIS di hardware HP; coba FHD."
-        videoFps > 30 -> "Frame rate ${videoFps}fps bisa membatasi EIS; coba 30fps."
-        else -> "Mode ini tidak diterima kamera HP; coba mode EIS lain di Setelan."
-    }
+    /** Jalur C: arahkan stream ke physical camera di dalam kamera logis (API 28+). */
+    private fun setPhysicalId(ext: Any, id: String): Boolean = try {
+        ext.javaClass.getMethod("setPhysicalCameraId", String::class.java).invoke(ext, id)
+        true
+    } catch (e: Throwable) { false }
 
     // ---------- bind kamera ----------
     private fun selector(): CameraSelector {
@@ -337,64 +362,104 @@ class CameraEngine(private val ctx: Context) {
         return p.bindToLifecycle(o, s, g.build())
     }
 
-    /** degrade: 0 = penuh, 1 = tanpa flag stabilisasi & fps tinggi, 2 = tanpa video. */
-    fun bind(degrade: Int = 0) {
-        val p = provider ?: return
-        val o = owner ?: return
+    private fun qualitySelector(): QualitySelector {
+        val order = when (videoQuality) {
+            0 -> listOf(Quality.HD, Quality.SD)
+            2 -> listOf(Quality.UHD, Quality.FHD, Quality.HD)
+            else -> listOf(Quality.FHD, Quality.HD)
+        }
+        return QualitySelector.fromOrderedList(order, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD))
+    }
+
+    /**
+     * Foto/Potret  -> Preview + ImageCapture (+ VideoCapture hanya bila Live aktif, dengan fallback).
+     * Video/Sinematik/Slo-mo -> unbindAll lalu HANYA Preview + VideoCapture.
+     * degrade: 0 penuh, 1 satu jenis stabilisasi & fps aman, 2 tanpa stabilisasi.
+     * Mengembalikan true bila kamera berhasil di-bind.
+     */
+    fun bind(degrade: Int = 0): Boolean {
+        val p = provider ?: return false
+        val o = owner ?: return false
         save()
         detect()
         p.unbindAll()
         stabActive = false
         bindCount++
+        imageCapture = null
+        videoCapture = null
+        liveAvailable = true
 
         val sel = selector()
         val sensorAr = if (ratio == Ratio.R9_16 || ratio == Ratio.FULL) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
-
-        val wantPreviewStab = degrade == 0 && stabOn && Build.VERSION.SDK_INT >= 33 &&
-            (stabMode == StabMode.PREVIEW || (stabMode == StabMode.AUTO && 2 in stabModes))
-        val wantVideoStab = degrade == 0 && stabOn && !wantPreviewStab &&
-            (stabMode == StabMode.EIS || stabMode == StabMode.PREVIEW || (stabMode == StabMode.AUTO && hasEis))
+        val hw = stabOn
+        val forcedPrev = stabMode == StabMode.PREVIEW
+        val prevOk = Build.VERSION.SDK_INT >= 33 && (stabMode == StabMode.AUTO || forcedPrev) && (2 in stabModes || forcedPrev)
+        val vidOk = hasEis || stabMode == StabMode.EIS || forcedPrev
+        val usePrevStab = degrade <= 1 && hw && prevOk
+        val useVidStab = mode.isVideo && hw && vidOk && (degrade == 0 || (degrade == 1 && !prevOk))
 
         val pb = Preview.Builder().setTargetAspectRatio(sensorAr)
-        applyStab(pb, wantPreviewStab)
-        if (wantPreviewStab) pb.setPreviewStabilizationEnabled(true)
+        applyStab(pb, usePrevStab)
+        if (usePrevStab) pb.setPreviewStabilizationEnabled(true)
+        physicalOverride?.let { setPhysicalId(Camera2Interop.Extender(pb), it) }
         val preview = pb.build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-        val ic = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setTargetAspectRatio(sensorAr).build()
-        imageCapture = ic
-        videoCapture = null
-
-        val bokehSel = try {
-            extMgr?.takeIf { it.isExtensionAvailable(sel, ExtensionMode.BOKEH) }
-                ?.getExtensionEnabledCameraSelector(sel, ExtensionMode.BOKEH)
-        } catch (e: Exception) { null }
-        bokehAvailable = bokehSel != null
         val vp = viewPort()
 
+        fun makeVideo(fps: Int, stab: Boolean): VideoCapture<Recorder> {
+            val rec = Recorder.Builder().setQualitySelector(qualitySelector()).build()
+            val vb = VideoCapture.Builder(rec)
+            if (stab) vb.setVideoStabilizationEnabled(true)
+            if (fps > 30) vb.setTargetFrameRate(Range(fps, fps))
+            physicalOverride?.let { setPhysicalId(Camera2Interop.Extender(vb), it) }
+            return vb.build()
+        }
+
+        fun makePhoto(): ImageCapture {
+            val ib = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setTargetAspectRatio(sensorAr)
+            physicalOverride?.let { setPhysicalId(Camera2Interop.Extender(ib), it) }
+            return ib.build()
+        }
+
         try {
-            if (mode == Mode.CINEMATIC && bokehSel != null) {
-                camera = bindGroup(p, o, bokehSel, vp, preview, ic)
+            if (mode.isVideo) {
+                // MODE VIDEO: hanya Preview + VideoCapture
+                val fps = if (degrade == 0) effectiveFps else 30
+                val vc = makeVideo(fps, useVidStab)
+                camera = bindGroup(p, o, sel, vp, preview, vc)
+                videoCapture = vc
             } else {
-                if (mode == Mode.CINEMATIC) message = "Bokeh tidak didukung di HP ini"
-                if (degrade >= 2) {
-                    camera = bindGroup(p, o, sel, vp, preview, ic)
+                val ic = makePhoto()
+                imageCapture = ic
+                val bokehSel = try {
+                    extMgr?.takeIf { it.isExtensionAvailable(sel, ExtensionMode.BOKEH) }
+                        ?.getExtensionEnabledCameraSelector(sel, ExtensionMode.BOKEH)
+                } catch (e: Exception) { null }
+                bokehAvailable = bokehSel != null
+                if (mode == Mode.PORTRAIT && bokehSel != null) {
+                    camera = bindGroup(p, o, bokehSel, vp, preview, ic)
                 } else {
-                    val q = when (videoQuality) { 0 -> Quality.HD; 2 -> Quality.UHD; else -> Quality.FHD }
-                    val rec = Recorder.Builder()
-                        .setQualitySelector(QualitySelector.from(q, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
-                        .build()
-                    val vb = VideoCapture.Builder(rec)
-                    if (wantVideoStab) vb.setVideoStabilizationEnabled(true)
-                    if (degrade == 0 && videoFps > 30) vb.setTargetFrameRate(Range(videoFps, videoFps))
-                    val vc = vb.build()
-                    camera = bindGroup(p, o, sel, vp, preview, ic, vc)
-                    videoCapture = vc
+                    if (mode == Mode.PORTRAIT) message = "Bokeh potret tidak didukung di HP ini"
+                    if (live && degrade < 2) {
+                        try {
+                            val vc = makeVideo(30, false)
+                            camera = bindGroup(p, o, sel, vp, preview, ic, vc)
+                            videoCapture = vc
+                        } catch (e: Exception) {
+                            p.unbindAll()
+                            liveAvailable = false
+                            message = "Live Photo tidak didukung bersama foto di HP ini; foto biasa dipakai."
+                            camera = bindGroup(p, o, sel, vp, preview, makePhoto().also { imageCapture = it })
+                        }
+                    } else {
+                        camera = bindGroup(p, o, sel, vp, preview, ic)
+                    }
                 }
             }
             camera?.cameraInfo?.zoomState?.observe(o) { zs ->
                 minZ = zs.minZoomRatio; maxZ = zs.maxZoomRatio; zoom = zs.zoomRatio
-                if (activeCamId == null) { defMinZ = zs.minZoomRatio; defMaxZ = zs.maxZoomRatio }
+                if (activeCamId == null && physicalOverride == null) { defMinZ = zs.minZoomRatio; defMaxZ = zs.maxZoomRatio }
             }
             camera?.cameraInfo?.exposureState?.let { es ->
                 expMin = es.exposureCompensationRange.lower
@@ -403,35 +468,75 @@ class CameraEngine(private val ctx: Context) {
                 if (es.isExposureCompensationSupported)
                     camera?.cameraControl?.setExposureCompensationIndex(exposureIndex.coerceIn(expMin, expMax))
             }
+            if (degrade > 0 && message == null)
+                message = "Kombinasi ${listOf("720p", "1080p", "4K")[videoQuality]} • ${effectiveFps}fps + stabilisasi " +
+                    "dibatasi hardware HP. Memakai pengaturan aman."
+            return true
         } catch (e: Exception) {
-            when {
-                activeCamId != null -> {
-                    message = "Camera ID $activeCamId tidak bisa dibuka: ${e.message?.take(80)}"
-                    activeCamId = null
-                    bind()
+            return when {
+                activeCamId != null || physicalOverride != null -> {
+                    message = "Kamera pilihan ditolak sistem: ${e.message?.take(90)}"
+                    false
                 }
-                degrade == 0 && (wantPreviewStab || wantVideoStab || videoFps > 30) -> {
-                    message = "Kombinasi ${listOf("720p", "1080p", "4K")[videoQuality]} • ${videoFps}fps + stabilisasi " +
-                        "dibatasi hardware HP. Memakai pengaturan aman."
-                    bind(1)
+                degrade == 0 -> bind(1)
+                degrade == 1 -> bind(2)
+                else -> {
+                    message = "Gagal membuka kamera: ${e.message?.take(120)}"
+                    false
                 }
-                degrade < 2 -> bind(2)
-                else -> message = "Gagal membuka kamera: ${e.message}"
             }
         }
     }
 
-    fun setExposure(i: Int) {
-        exposureIndex = i.coerceIn(expMin, expMax)
-        try { camera?.cameraControl?.setExposureCompensationIndex(exposureIndex) } catch (_: Exception) {}
+    // ---------- lensa: Jalur A / B / C ----------
+    fun switchToMain() {
+        if (activeCamId != null || physicalOverride != null) {
+            activeCamId = null
+            physicalOverride = null
+            bind()
+        }
     }
 
-    fun expLabel(): String {
-        val v = exposureIndex * expStep
-        return (if (v > 0.04f) "+" else "") + String.format(Locale.US, "%.1f", if (abs(v) < 0.04f) 0f else v)
+    fun useCamera(id: String?) {
+        physicalOverride = null
+        activeCamId = id
+        if (!bind() && id != null) { activeCamId = null; bind() }
     }
 
-    fun useCamera(id: String?) { activeCamId = id; bind() }
+    /** Jalur A (zoom logis) -> Jalur B (Camera ID) -> Jalur C (physical camera). Selalu memberi diagnostik bila gagal. */
+    suspend fun switchToUltrawide() {
+        // Jalur A
+        if (activeCamId == null && physicalOverride == null && defMinZ < 0.99f) {
+            smoothZoomTo(defMinZ)
+            return
+        }
+        if (activeCamId != null || physicalOverride != null) {
+            activeCamId = null; physicalOverride = null; bind(); delay(350)
+            if (defMinZ < 0.99f) { smoothZoomTo(defMinZ); return }
+        }
+        val u = ultra
+        if (u == null) {
+            message = "Ultrawide tidak terdeteksi. Kamera yang terbaca:\n$lensDump"
+            return
+        }
+        // Jalur B
+        if (u.openable) {
+            activeCamId = u.id
+            if (bind()) { zoom = 1f; return }
+            activeCamId = null
+        }
+        // Jalur C
+        if (Build.VERSION.SDK_INT >= 28) {
+            val logical = u.parent ?: ""
+            if (logical.isNotEmpty() || !u.openable) {
+                physicalOverride = u.id
+                if (bind()) return
+                physicalOverride = null
+            }
+        }
+        bind()
+        message = "Semua jalur ultrawide ditolak HP/vendor. Kamera yang terbaca:\n$lensDump"
+    }
 
     fun addLens(label: String, id: String, front: Boolean) {
         val l = label.replace(";", "").replace("|", "")
@@ -452,20 +557,24 @@ class CameraEngine(private val ctx: Context) {
         facing = if (facing == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
         activeCamId = null
+        physicalOverride = null
         bind()
     }
 
     fun selectMode(m: Mode) {
         if (recordingNow || m == mode) return
-        val rebind = (m == Mode.CINEMATIC) || (mode == Mode.CINEMATIC)
         mode = m
-        if (rebind) bind()
+        bind()   // set use case berbeda per mode: foto = Preview+ImageCapture, video = Preview+VideoCapture
     }
 
-    // ---------- zoom & fokus ----------
+    fun cycleStab() {
+        stabLevel = StabLevel.values()[(stabLevel.ordinal + 1) % StabLevel.values().size]
+        bind()
+    }
+
+    // ---------- zoom, fokus, eksposur ----------
     suspend fun smoothZoomTo(t: Float) {
         val target = t.coerceIn(minZ, maxZ)
-        // animasi pada skala logaritmik + pegas ala iOS agar perpindahan FOV terasa merata
         Animatable(ln(zoom.coerceAtLeast(0.01f))).animateTo(
             ln(target),
             spring(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow)
@@ -483,10 +592,26 @@ class CameraEngine(private val ctx: Context) {
         camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(pt).build())
     }
 
+    fun setExposure(i: Int) {
+        exposureIndex = i.coerceIn(expMin, expMax)
+        try { camera?.cameraControl?.setExposureCompensationIndex(exposureIndex) } catch (_: Exception) {}
+    }
+
+    fun expLabel(): String {
+        val v = exposureIndex * expStep
+        return (if (v > 0.04f) "+" else "") + String.format(Locale.US, "%.1f", if (abs(v) < 0.04f) 0f else v)
+    }
+
     // ---------- shutter ----------
     suspend fun shutter() {
         if (recordingNow) { stopVideo(); return }
-        if (mode == Mode.VIDEO && videoCapture != null) { startVideo(); return }
+        if (mode.isVideo) {
+            if (videoCapture == null) {
+                message = "Video tidak bisa dibuka di kamera ini. Coba kualitas 1080p/30fps atau kamera utama."
+                return
+            }
+            startVideo(); return
+        }
         if (timer > 0) {
             for (i in timer downTo 1) { countdown = i; delay(1000) }
             countdown = 0
@@ -510,7 +635,7 @@ class CameraEngine(private val ctx: Context) {
     }
 
     private suspend fun photo() {
-        val ic = imageCapture ?: return
+        val ic = imageCapture ?: run { message = "Kamera foto belum siap"; return }
         val back = facing == CameraSelector.LENS_FACING_BACK
         if (flash == FlashMode.ON) blinkFlash()
         ic.flashMode = when {
@@ -521,11 +646,12 @@ class CameraEngine(private val ctx: Context) {
         }
         if (!back && flash == FlashMode.ON) screenFlash = true
 
-        val name = (if (live) "LIVE_" else "IMG_") + stamp()
+        val isLive = live && videoCapture != null
+        val name = (if (isLive) "LIVE_" else "IMG_") + stamp()
         var liveRec: Recording? = null
-        if (live && videoCapture != null) {
+        if (isLive) {
             liveRec = startRec(name, audio = true)
-            delay(700)   // beta: belum ada pre-roll
+            delay(700)
         }
         val uri = takeJpeg(name)
         screenFlash = false
@@ -558,18 +684,28 @@ class CameraEngine(private val ctx: Context) {
     private fun startRec(name: String, audio: Boolean): Recording? {
         val vc = videoCapture ?: return null
         val cv = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/uiCam")
         }
         val out = MediaStoreOutputOptions.Builder(ctx.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
             .setContentValues(cv).build()
-        var pr = vc.output.prepareRecording(ctx, out)
-        val micOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        if (audio && micOk) pr = pr.withAudioEnabled()
-        return pr.start(main) { ev ->
-            if (ev is VideoRecordEvent.Finalize && !ev.hasError() && !name.startsWith("LIVE_"))
-                lastUri = ev.outputResults.outputUri
+        return try {
+            var pr = vc.output.prepareRecording(ctx, out)
+            val micOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (audio && micOk) pr = pr.withAudioEnabled()
+            pr.start(main) { ev ->
+                if (ev is VideoRecordEvent.Finalize) {
+                    if (ev.hasError()) {
+                        recordingNow = false
+                        message = "Rekaman berhenti (kode ${ev.error}). Coba 1080p/30fps."
+                    } else if (!name.startsWith("LIVE_")) lastUri = ev.outputResults.outputUri
+                }
+            }
+        } catch (e: Exception) {
+            message = "Gagal memulai rekaman: ${e.message?.take(100)}"
+            null
         }
     }
 
