@@ -118,6 +118,8 @@ class GyroStab(ctx: Context) : SensorEventListener {
         if (e.timestamp - rateT0 >= 1_000_000_000L) { rateHz = rateN; rateN = 0; rateT0 = e.timestamp }
     }
 
+    override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+
     /** Guncangan (rad) pada waktu tsNs; tsNs <= 0 atau di luar riwayat = sampel terbaru. */
     @Synchronized
     fun at(tsNs: Long, out: FloatArray) {
