@@ -5,7 +5,6 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.camera.core.CameraSelector
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -29,6 +28,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,8 +46,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -85,6 +83,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
@@ -99,52 +98,46 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private val Yellow = Color(0xFFFFD60A)
 private val Red = Color(0xFFFF3B30)
 
-/** Pegas UI utama (pil lensa, wheel mode, rana). */
-private fun <T> springUi() = spring<T>(dampingRatio = 0.72f, stiffness = 380f)
-
-/** Pegas iOS untuk pop-out menu dan haptic-linked motion. */
-private fun <T> ios() = spring<T>(dampingRatio = Spring.DampingRatioLowBouncy, stiffness = Spring.StiffnessMediumLow)
+/** Pegas UI tunggal untuk semua interaksi. */
+private fun <T> ui() = spring<T>(dampingRatio = 0.75f, stiffness = 400f)
 
 // ================= LIQUID GLASS =================
 
 /**
- * Material kaca cair: alas putih 0.14, gradasi translusen, pantulan hangat/dingin di tepi,
- * pita specular yang bergeser mengikuti kemiringan HP (GlassTilt, hanya fase draw),
- * border spekular (putih 0.45 kiri-atas -> transparan -> putih 0.20 kanan-bawah), bayangan lembut.
+ * Material kaca cair: alas semi-transparan (0xFF2C2C2E alfa 0.48), border 1.dp specular
+ * (putih 0.65 kiri-atas -> 0.05 tengah -> 0.30 kanan-bawah), bayangan 8.dp, dan pita kilau
+ * halus yang bergeser mengikuti kemiringan HP (hanya fase draw, tanpa recomposition).
  */
-fun Modifier.liquidGlass(shape: Shape = RoundedCornerShape(22.dp)): Modifier =
+fun Modifier.liquidGlass(
+    shape: Shape = RoundedCornerShape(22.dp),
+    base: Color = Color(0xFF2C2C2E).copy(alpha = 0.48f)
+): Modifier =
     this.shadow(8.dp, shape, clip = false, ambientColor = Color(0x33000000), spotColor = Color(0x40000000))
         .clip(shape)
-        .background(Color.White.copy(alpha = 0.14f))
-        .background(Brush.linearGradient(listOf(Color.White.copy(0.22f), Color.Transparent, Color.White.copy(0.10f))))
-        .background(
-            Brush.horizontalGradient(
-                0f to Color(0x33FFBE96), 0.2f to Color.Transparent,
-                0.8f to Color.Transparent, 1f to Color(0x3396B4FF)
-            )
-        )
+        .background(base)
+        .background(Brush.linearGradient(listOf(Color.White.copy(0.14f), Color.Transparent, Color.White.copy(0.06f))))
         .drawBehind {
             val cx = size.width * (0.5f + GlassTilt.x * 0.7f)
             val w = size.width * 0.45f
             drawRect(
                 Brush.linearGradient(
-                    colors = listOf(Color.Transparent, Color.White.copy(0.18f), Color.Transparent),
+                    colors = listOf(Color.Transparent, Color.White.copy(0.10f), Color.Transparent),
                     start = Offset(cx - w, 0f), end = Offset(cx + w, size.height)
                 )
             )
         }
         .border(
             1.dp,
-            Brush.linearGradient(0f to Color.White.copy(0.45f), 0.5f to Color.Transparent, 1f to Color.White.copy(0.20f)),
+            Brush.linearGradient(0f to Color.White.copy(0.65f), 0.5f to Color.White.copy(0.05f), 1f to Color.White.copy(0.30f)),
             shape
         )
-
-fun Modifier.glass(shape: Shape = RoundedCornerShape(22.dp)): Modifier = liquidGlass(shape)
 
 @Composable
 fun LiquidGlassSurface(
@@ -154,10 +147,9 @@ fun LiquidGlassSurface(
     content: @Composable BoxScope.() -> Unit
 ) {
     Box(modifier.liquidGlass(shape)) {
-        // pendar pembiasan lembut (blur kecil & statis, bukan blur di atas preview)
         if (glow) Box(
             Modifier.align(Alignment.TopStart).offset(x = (-24).dp, y = (-24).dp).size(120.dp)
-                .blur(26.dp).background(Color.White.copy(0.16f), CircleShape)
+                .blur(26.dp).background(Color.White.copy(0.14f), CircleShape)
         )
         content()
     }
@@ -165,7 +157,7 @@ fun LiquidGlassSurface(
 
 // ================= IKON =================
 
-enum class Ic { BOLT, LIVE, TIMER, EXPOSURE, ASPECT, UP, DOWN, FLIP, SUN, STAB }
+enum class Ic { BOLT, LIVE, TIMER, EXPOSURE, ASPECT, MENU6, FLIP, SUN, STAB, APERTURE, STYLES }
 
 @Composable
 fun Icon24(kind: Ic, color: Color = Color.White, size: Dp = 22.dp) {
@@ -200,9 +192,14 @@ fun Icon24(kind: Ic, color: Color = Color.White, size: Dp = 22.dp) {
                 drawRoundRect(color, p(3.5f, 3.5f), Size(17f * s, 17f * s), CornerRadius(4f * s), style = st)
                 line(12f, 5f, 12f, 11f); line(9f, 8f, 15f, 8f); line(9f, 17f, 15f, 17f)
             }
-            Ic.ASPECT -> drawRoundRect(color, p(4f, 5f), Size(16f * s, 14f * s), CornerRadius(2.5f * s), style = st)
-            Ic.UP -> drawPath(poly(false, 6f, 15f, 12f, 9f, 18f, 15f), color, style = st)
-            Ic.DOWN -> drawPath(poly(false, 6f, 9f, 12f, 15f, 18f, 9f), color, style = st)
+            Ic.ASPECT -> {
+                drawRoundRect(color, p(3.5f, 6f), Size(17f * s, 12f * s), CornerRadius(2.5f * s), style = st)
+                line(7f, 10f, 7f, 8.5f); line(7f, 8.5f, 8.5f, 8.5f)
+                line(17f, 14f, 17f, 15.5f); line(17f, 15.5f, 15.5f, 15.5f)
+            }
+            Ic.MENU6 -> {
+                for (x in listOf(8.5f, 15.5f)) for (y in listOf(6.5f, 12f, 17.5f)) drawCircle(color, 1.7f * s, p(x, y))
+            }
             Ic.FLIP -> {
                 drawArc(color, 200f, 130f, false, p(4f, 4f), Size(16f * s, 16f * s), style = st)
                 drawArc(color, 20f, 130f, false, p(4f, 4f), Size(16f * s, 16f * s), style = st)
@@ -218,18 +215,37 @@ fun Icon24(kind: Ic, color: Color = Color.White, size: Dp = 22.dp) {
                 drawRoundRect(color, p(3.5f, 5.5f), Size(17f * s, 13f * s), CornerRadius(3f * s), style = st)
                 line(8f, 10.5f, 16f, 10.5f); line(9.5f, 14f, 14.5f, 14f)
             }
+            Ic.APERTURE -> {
+                drawCircle(color, 9f * s, p(12f, 12f), style = st)
+                val hex = FloatArray(12)
+                for (k in 0 until 6) {
+                    val a = Math.toRadians(k * 60.0 + 30.0)
+                    hex[k * 2] = (12.0 + 4.5 * cos(a)).toFloat()
+                    hex[k * 2 + 1] = (12.0 + 4.5 * sin(a)).toFloat()
+                }
+                drawPath(poly(true, *hex), color, style = st)
+                for (k in 0 until 6 step 2) {
+                    val a = Math.toRadians(k * 60.0 + 30.0)
+                    line(hex[k * 2], hex[k * 2 + 1], (12.0 + 9.0 * cos(a)).toFloat(), (12.0 + 9.0 * sin(a)).toFloat())
+                }
+            }
+            Ic.STYLES -> {
+                drawCircle(color, 5f * s, p(12f, 8.5f), style = st)
+                drawCircle(color, 5f * s, p(8.3f, 14.8f), style = st)
+                drawCircle(color, 5f * s, p(15.7f, 14.8f), style = st)
+            }
         }
     }
 }
 
-private fun flashLabel(f: FlashMode) = when (f) { FlashMode.OFF -> "Mati"; FlashMode.AUTO -> "Auto"; FlashMode.ON -> "Nyala" }
+private fun flashLabel(f: FlashMode) = when (f) { FlashMode.OFF -> "OFF"; FlashMode.AUTO -> "AUTO"; FlashMode.ON -> "ON" }
 private fun nextFlash(f: FlashMode) = FlashMode.values()[(f.ordinal + 1) % 3]
-private fun qualityLabel(q: Int) = listOf("720p", "1080p", "4K")[q.coerceIn(0, 2)]
+private fun formatLabel(engine: CameraEngine) = listOf("HD", "FHD", "4K")[engine.videoQuality.coerceIn(0, 2)] + " " + engine.effectiveFps
 
 // ================= LAYAR UTAMA =================
 
 @Composable
-fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
+fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroStab) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -237,26 +253,24 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
     var showSettings by remember { mutableStateOf(false) }
     var showGallery by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
+    var showExp by remember { mutableStateOf(false) }
+    var modesExpanded by remember { mutableStateOf(false) }
+    var modeTouch by remember { mutableIntStateOf(0) }
     var focusPt by remember { mutableStateOf<Offset?>(null) }
     var focusKey by remember { mutableIntStateOf(0) }
+    var sweep by remember { mutableStateOf(0f) }
     val tick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
 
-    // Hybrid Gyro-EIS aktif di SEMUA mode selama level = GYRO+
-    DisposableEffect(engine.gyroOn) {
-        gyro.invert = engine.gyroInvert
-        if (engine.gyroOn && gyro.available) gyro.start()
-        onDispose { gyro.stop() }
-    }
-    LaunchedEffect(engine.gyroInvert) { gyro.invert = engine.gyroInvert }
     DisposableEffect(Unit) { level.start(); onDispose { level.stop() } }
     LaunchedEffect(focusPt, focusKey) { if (focusPt != null) { delay(2400); focusPt = null } }
+    LaunchedEffect(modesExpanded, modeTouch) { if (modesExpanded) { delay(3000); modesExpanded = false } }
     LaunchedEffect(engine.message) {
         engine.message?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show(); engine.message = null }
     }
     LaunchedEffect(engine.bindCount, engine.stabLevel) {
-        if (engine.stabLevel == StabLevel.EIS || (engine.stabLevel == StabLevel.GYRO && !gyro.available)) {
+        if (engine.stabLevel != StabLevel.OFF) {
             delay(2500)
-            if (!engine.stabActive) Toast.makeText(ctx, "Stabilizer belum terpasang. " + engine.stabHint(), Toast.LENGTH_LONG).show()
+            if (!engine.stabActive && !engine.gyroOn) Toast.makeText(ctx, "Stabilizer belum terpasang. " + engine.stabHint(), Toast.LENGTH_LONG).show()
         }
     }
     val isLevel by remember { derivedStateOf { engine.levelOn && abs(level.roll) < 1f && abs(GlassTilt.y) < 0.85f } }
@@ -264,24 +278,17 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
 
-        // ===== viewfinder =====
+        // ===== viewfinder full-bleed (sudut 36.dp); rasio lain = bingkai di tengah =====
         val full = engine.ratio == Ratio.FULL
         val pvMod = if (full) Modifier.fillMaxSize()
-        else Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp)
+        else Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp)
             .fillMaxWidth().aspectRatio(engine.ratio.w.toFloat() / engine.ratio.h.toFloat())
-        Box(pvMod.clip(RoundedCornerShape(if (full) 0.dp else 20.dp)).background(Color(0xFF111111))) {
+        Box(pvMod.clip(RoundedCornerShape(if (full) 36.dp else 24.dp)).background(Color(0xFF111111))) {
+            // stabilisasi gyro & bokeh dilakukan di pipeline OpenGL engine (preview + rekaman); tidak ada transform di UI
             AndroidView(
                 factory = { engine.previewView },
                 modifier = Modifier.fillMaxSize().graphicsLayer {
-                    val g = engine.gyroOn && gyro.available
-                    val sc = if (g) 1.12f else 1f          // overscan crop 1.12
-                    scaleX = sc; scaleY = sc
-                    if (g) {
-                        translationX = gyro.nx * size.width
-                        translationY = gyro.ny * size.height
-                        rotationZ = gyro.roll
-                    }
-                    if (engine.facing == CameraSelector.LENS_FACING_FRONT && !engine.mirrorFront) scaleX = -sc
+                    if (engine.facing == CameraSelector.LENS_FACING_FRONT && !engine.mirrorFront) scaleX = -1f
                 }
             )
             if (engine.grid) GridOverlay()
@@ -303,122 +310,123 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
                     fontWeight = FontWeight.Light, modifier = Modifier.align(Alignment.Center))
         }
 
-        // scrim
-        Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(150.dp)
+        // scrim agar kontrol terbaca
+        Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(140.dp)
             .background(Brush.verticalGradient(listOf(Color(0x66000000), Color.Transparent))))
-        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(360.dp)
+        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(380.dp)
             .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xC7080614)))))
 
-        // ===== top bar =====
-        Column(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(46.dp).liquidGlass(CircleShape).clickable { engine.flash = nextFlash(engine.flash) },
+        // ===== top bar: kiri = format video, kanan = kapsul Flash + Stabilizer + Menu =====
+        Row(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(Modifier.weight(1f).height(44.dp), contentAlignment = Alignment.CenterStart) {
+                AnimatedVisibility(visible = engine.mode.isVideo, enter = fadeIn(ui()), exit = fadeOut(ui())) {
+                    Text(
+                        formatLabel(engine), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { tick(); engine.cycleVideoFormat() }
+                            .padding(horizontal = 6.dp, vertical = 8.dp)
+                    )
+                }
+                if (engine.recordingNow)
+                    Text("● REC", color = Red, fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                        modifier = Modifier.padding(start = 6.dp))
+            }
+            val lit = when (engine.stabLevel) {
+                StabLevel.OFF -> false
+                StabLevel.EIS -> engine.stabActive || engine.gyroOn
+                StabLevel.GYRO -> engine.stabActive || engine.gyroOn
+            }
+            Row(
+                Modifier.height(44.dp).liquidGlass(RoundedCornerShape(22.dp)).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.size(40.dp).clip(CircleShape).clickable { tick(); engine.flash = nextFlash(engine.flash) },
                     contentAlignment = Alignment.Center) {
                     Icon24(Ic.BOLT, if (engine.flash != FlashMode.OFF) Yellow else Color.White)
                 }
-                // kapsul status: Stabilizer + resolusi + panah menu
-                val lit = when (engine.stabLevel) {
-                    StabLevel.OFF -> false
-                    StabLevel.EIS -> engine.stabActive
-                    StabLevel.GYRO -> engine.stabActive || gyro.available
-                }
                 Row(
-                    Modifier.height(44.dp).liquidGlass(RoundedCornerShape(22.dp)).padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    Modifier.height(40.dp).clip(RoundedCornerShape(20.dp)).clickable { tick(); engine.cycleStab() }
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    Row(
-                        Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).clickable {
-                            tick(); engine.cycleStab()
-                            if (engine.stabLevel == StabLevel.GYRO && !gyro.available)
-                                Toast.makeText(ctx, "HP tidak punya sensor gyro; GYRO+ hanya memakai EIS hardware.", Toast.LENGTH_LONG).show()
-                        }.padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon24(Ic.STAB, if (lit) Yellow else if (engine.stabOn) Color.White.copy(0.6f) else Color.White.copy(0.45f), 20.dp)
-                        if (engine.stabOn) Text(engine.stabLevel.label, color = Yellow, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(
-                        qualityLabel(engine.videoQuality) + " • ${engine.effectiveFps}",
-                        color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                    Box(Modifier.size(36.dp).clip(CircleShape).clickable { menuOpen = !menuOpen }, contentAlignment = Alignment.Center) {
-                        Icon24(if (menuOpen) Ic.UP else Ic.DOWN, size = 20.dp)
-                    }
+                    Icon24(Ic.STAB, if (lit) Yellow else if (engine.stabOn) Color.White.copy(0.65f) else Color.White.copy(0.5f), 20.dp)
+                    if (engine.stabOn) Text(engine.stabLevel.label, color = if (lit) Yellow else Color.White.copy(0.7f),
+                        fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
-                Box(Modifier.size(46.dp).liquidGlass(CircleShape).clickable { engine.live = !engine.live; engine.save(); engine.bind() },
+                Box(Modifier.size(40.dp).clip(CircleShape).clickable { tick(); menuOpen = !menuOpen },
                     contentAlignment = Alignment.Center) {
-                    Icon24(Ic.LIVE, if (engine.live) Yellow else Color.White)
-                }
-            }
-            if (engine.recordingNow)
-                Text("● REC", color = Red, fontWeight = FontWeight.Bold, fontSize = 13.sp,
-                    modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp).liquidGlass(CircleShape)
-                        .padding(horizontal = 12.dp, vertical = 4.dp))
-            AnimatedVisibility(
-                visible = menuOpen,
-                enter = fadeIn(ios()) + scaleIn(ios(), initialScale = 0.88f, transformOrigin = TransformOrigin(0.5f, 0f)),
-                exit = fadeOut(ios()) + scaleOut(ios(), targetScale = 0.9f, transformOrigin = TransformOrigin(0.5f, 0f))
-            ) {
-                Column {
-                    Spacer(Modifier.height(12.dp))
-                    LiquidGlassSurface(Modifier.fillMaxWidth(), RoundedCornerShape(32.dp), glow = true) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Tile(Modifier.weight(1f), Ic.BOLT, "Flash", flashLabel(engine.flash), engine.flash != FlashMode.OFF) {
-                                    engine.flash = nextFlash(engine.flash)
-                                }
-                                Tile(Modifier.weight(1f), Ic.LIVE, "Live Photo", if (engine.live) "Aktif" else "Mati", engine.live) {
-                                    engine.live = !engine.live; engine.save(); engine.bind()
-                                }
-                                Tile(Modifier.weight(1f), Ic.TIMER, "Timer", if (engine.timer == 0) "Mati" else "${engine.timer}s", engine.timer != 0) {
-                                    engine.timer = when (engine.timer) { 0 -> 3; 3 -> 10; else -> 0 }; engine.save()
-                                }
-                            }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Tile(Modifier.weight(1f), Ic.ASPECT, "Rasio", engine.ratio.label, false) {
-                                    engine.ratio = Ratio.values()[(engine.ratio.ordinal + 1) % Ratio.values().size]; engine.bind()
-                                }
-                                Tile(Modifier.weight(1f), Ic.STAB, "Stabilizer", engine.stabLevel.label, engine.stabOn) {
-                                    engine.cycleStab()
-                                }
-                                Tile(Modifier.weight(1f), Ic.SUN, "Setelan", "Lainnya", false) {
-                                    showSettings = true; menuOpen = false
-                                }
-                            }
-                            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Icon24(Ic.SUN, if (engine.exposureIndex != 0) Yellow else Color.White, 20.dp)
-                                if (engine.expMax > engine.expMin) {
-                                    Slider(
-                                        value = engine.exposureIndex.toFloat(),
-                                        onValueChange = { engine.setExposure(it.roundToInt()) },
-                                        valueRange = engine.expMin.toFloat()..engine.expMax.toFloat(),
-                                        steps = (engine.expMax - engine.expMin - 1).coerceAtLeast(0),
-                                        modifier = Modifier.weight(1f),
-                                        colors = SliderDefaults.colors(
-                                            thumbColor = Yellow, activeTrackColor = Yellow,
-                                            inactiveTrackColor = Color.White.copy(0.3f),
-                                            activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent
-                                        )
-                                    )
-                                } else {
-                                    Text("Eksposur tidak didukung kamera ini", color = Color.White.copy(0.6f), fontSize = 12.sp,
-                                        modifier = Modifier.weight(1f))
-                                }
-                                Text(engine.expLabel(), color = Yellow, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
+                    Icon24(Ic.MENU6, if (menuOpen) Yellow else Color.White)
                 }
             }
         }
 
-        // ===== bawah: pil lensa, kontrol, wheel mode =====
+        // ===== bottom control deck (usap ke atas untuk membuka menu) =====
         Column(
-            Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 10.dp),
+            Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 10.dp)
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures(onDragStart = { sweep = 0f }, onDragEnd = { sweep = 0f }) { _, dy ->
+                        sweep += dy
+                        if (sweep < -48.dp.toPx()) { if (!menuOpen) tick(); menuOpen = true; sweep = 0f }
+                        else if (sweep > 48.dp.toPx()) { menuOpen = false; sweep = 0f }
+                    }
+                },
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // --- Pop-Out Control Menu (kartu Liquid Glass besar) ---
+            AnimatedVisibility(
+                visible = menuOpen,
+                enter = fadeIn(ui()) + scaleIn(ui(), initialScale = 0.9f, transformOrigin = TransformOrigin(0.5f, 1f)),
+                exit = fadeOut(ui()) + scaleOut(ui(), targetScale = 0.92f, transformOrigin = TransformOrigin(0.5f, 1f))
+            ) {
+                Column {
+                    LiquidGlassSurface(Modifier.padding(horizontal = 16.dp).fillMaxWidth(), RoundedCornerShape(34.dp), glow = true) {
+                        Column(
+                            Modifier.padding(horizontal = 14.dp, vertical = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                MenuBtn(Ic.BOLT, "FLASH", flashLabel(engine.flash), engine.flash != FlashMode.OFF) {
+                                    engine.flash = nextFlash(engine.flash)
+                                }
+                                MenuBtn(
+                                    Ic.APERTURE, "BOKEH",
+                                    if (engine.bokehSource == "ML Kit") CameraEngine.apertureNames[engine.bokehLevel]
+                                    else if (engine.bokehSource == "bawaan HP") "HP" else "-",
+                                    engine.bokehSource != "-"
+                                ) { engine.cycleBokeh() }
+                                MenuBtn(Ic.TIMER, "TIMER", if (engine.timer == 0) "OFF" else "${engine.timer}S", engine.timer != 0) {
+                                    engine.timer = when (engine.timer) { 0 -> 3; 3 -> 10; else -> 0 }; engine.save()
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                MenuBtn(Ic.EXPOSURE, "EXPOSURE", engine.expLabel(), engine.exposureIndex != 0 || showExp) {
+                                    showExp = !showExp
+                                }
+                                MenuBtn(Ic.STYLES, "STYLES", CameraEngine.styleNames[engine.styleIdx], engine.styleIdx != 0) {
+                                    engine.setStyle(engine.styleIdx + 1)
+                                }
+                                MenuBtn(Ic.ASPECT, "ASPECT", engine.ratio.label, engine.ratio != Ratio.FULL) {
+                                    engine.ratio = Ratio.values()[(engine.ratio.ordinal + 1) % Ratio.values().size]; engine.bind()
+                                }
+                            }
+                            AnimatedVisibility(visible = showExp, enter = fadeIn(ui()) + scaleIn(ui(), initialScale = 0.95f), exit = fadeOut(ui())) {
+                                ExposureRuler(engine)
+                            }
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                PillBtn("LIVE PHOTO " + if (engine.live) "ON" else "OFF", engine.live, Modifier.weight(1f)) {
+                                    engine.live = !engine.live; engine.save(); engine.bind()
+                                }
+                                PillBtn("SETELAN", false, Modifier.weight(1f)) { showSettings = true; menuOpen = false }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+            }
+
             ZoomChips(engine, tick)
             Spacer(Modifier.height(14.dp))
             Row(
@@ -428,12 +436,12 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
             ) {
                 Thumb(engine.lastUri) { showGallery = true }
                 Shutter(engine) { tick(); scope.launch { engine.shutter() } }
-                Box(Modifier.size(48.dp).liquidGlass(CircleShape).clickable { engine.flip() }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(48.dp).liquidGlass(CircleShape).clickable { tick(); engine.flip() }, contentAlignment = Alignment.Center) {
                     Icon24(Ic.FLIP)
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            ModeWheel(engine, tick)
+            Spacer(Modifier.height(10.dp))
+            ModeCapsule(engine, modesExpanded, onInteract = { modesExpanded = true; modeTouch++ }, onTick = tick)
         }
 
         if (engine.screenFlash) Box(Modifier.fillMaxSize().background(Color.White))
@@ -448,57 +456,125 @@ fun CameraScreen(engine: CameraEngine, gyro: GyroStab) {
 // ================= KOMPONEN =================
 
 @Composable
-private fun Tile(modifier: Modifier, ic: Ic, label: String, value: String, active: Boolean, onClick: () -> Unit) {
+private fun MenuBtn(ic: Ic, label: String, value: String, active: Boolean, onClick: () -> Unit) {
     val c = if (active) Yellow else Color.White
+    var pressed by remember { mutableStateOf(false) }
+    val sc by animateFloatAsState(if (pressed) 0.92f else 1f, ui(), label = "menuPress")
     Column(
-        modifier.height(88.dp).liquidGlass(RoundedCornerShape(24.dp))
-            .then(if (active) Modifier.background(Yellow.copy(0.20f)) else Modifier)
-            .clickable { onClick() },
-        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally
+        Modifier.width(88.dp).graphicsLayer { scaleX = sc; scaleY = sc }.pointerInput(Unit) {
+            detectTapGestures(onPress = { pressed = true; tryAwaitRelease(); pressed = false }, onTap = { onClick() })
+        },
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Icon24(ic, c, 26.dp)
-        Spacer(Modifier.height(6.dp))
-        Text(label, color = c, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-        Text(value, color = c.copy(0.85f), fontSize = 11.sp)
+        Box(
+            Modifier.size(56.dp).liquidGlass(CircleShape).then(if (active) Modifier.background(Yellow.copy(0.18f)) else Modifier),
+            contentAlignment = Alignment.Center
+        ) { Icon24(ic, c, 26.dp) }
+        Text(label, color = c, fontSize = 9.sp, letterSpacing = 0.8.sp, fontWeight = FontWeight.SemiBold)
+        Text(value, color = c.copy(0.75f), fontSize = 8.sp, letterSpacing = 0.4.sp)
     }
 }
 
 @Composable
-private fun ModeWheel(engine: CameraEngine, onTick: () -> Unit) {
-    val modes = Mode.values()
-    val itemW = 84.dp
-    val sel = modes.indexOf(engine.mode)
-    val shift = animateFloatAsState(((modes.size - 1) / 2f) - sel, springUi(), label = "wheel")
-    var drag by remember { mutableStateOf(0f) }
-    Box(
-        Modifier.fillMaxWidth().height(44.dp).pointerInput(Unit) {
-            detectHorizontalDragGestures(onDragStart = { drag = 0f }, onDragEnd = { drag = 0f }) { _, dx ->
-                drag += dx
-                if (abs(drag) > 36.dp.toPx()) {
-                    val i = modes.indexOf(engine.mode) + if (drag < 0) 1 else -1
-                    if (i in modes.indices) { onTick(); engine.selectMode(modes[i]) }
-                    drag = 0f
+private fun PillBtn(text: String, active: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Box(modifier.height(40.dp).liquidGlass(RoundedCornerShape(50)).clickable { onClick() }, contentAlignment = Alignment.Center) {
+        Text(text, color = if (active) Yellow else Color.White, fontSize = 10.sp, letterSpacing = 0.8.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Penggaris eksposur horizontal kuning: geser kiri/kanan. */
+@Composable
+private fun ExposureRuler(engine: CameraEngine) {
+    var acc by remember { mutableStateOf(0f) }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(engine.expLabel() + " EV", color = Yellow, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Box(
+            Modifier.fillMaxWidth().height(44.dp).pointerInput(Unit) {
+                detectHorizontalDragGestures { change, dx ->
+                    change.consume()
+                    acc -= dx
+                    val s = 14.dp.toPx()
+                    while (abs(acc) >= s) {
+                        engine.setExposure(engine.exposureIndex + if (acc > 0) 1 else -1)
+                        acc -= if (acc > 0) s else -s
+                    }
                 }
             }
-        },
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val step = 14.dp.toPx()
+                val cx = size.width / 2
+                if (engine.expMax > engine.expMin) {
+                    for (i in engine.expMin..engine.expMax) {
+                        val x = cx + (i - engine.exposureIndex) * step
+                        if (x < 0f || x > size.width) continue
+                        val major = i % 3 == 0
+                        val h = if (major) 18.dp.toPx() else 10.dp.toPx()
+                        drawLine(Yellow.copy(if (major) 0.9f else 0.5f), Offset(x, size.height / 2 - h / 2),
+                            Offset(x, size.height / 2 + h / 2), 1.5.dp.toPx(), StrokeCap.Round)
+                    }
+                }
+                drawLine(Yellow, Offset(cx, 4.dp.toPx()), Offset(cx, size.height - 4.dp.toPx()), 2.5.dp.toPx(), StrokeCap.Round)
+            }
+        }
+    }
+}
+
+/**
+ * Kapsul mode: default menonjolkan VIDEO + PHOTO berdampingan. Geser/ketuk -> melebar
+ * menampilkan TIME-LAPSE, SLO-MO, CINEMATIC, VIDEO, PHOTO, PORTRAIT, PANO.
+ */
+@Composable
+private fun ModeCapsule(engine: CameraEngine, expanded: Boolean, onInteract: () -> Unit, onTick: () -> Unit) {
+    val modes = Mode.values()
+    val itemW = 80.dp
+    val sel = modes.indexOf(engine.mode)
+    val vid = modes.indexOf(Mode.VIDEO)
+    val pho = modes.indexOf(Mode.PHOTO)
+    val centerTarget = if (!expanded && (engine.mode == Mode.VIDEO || engine.mode == Mode.PHOTO)) (vid + pho) / 2f else sel.toFloat()
+    val center = animateFloatAsState(centerTarget, ui(), label = "modeCenter")
+    val screenW = LocalConfiguration.current.screenWidthDp.dp
+    val width by animateDpAsState(if (expanded) screenW - 24.dp else itemW * 2 + 12.dp, ui(), label = "modeWidth")
+    var drag by remember { mutableStateOf(0f) }
+
+    Box(
+        Modifier.width(width).height(44.dp)
+            .liquidGlass(CircleShape, Color(0xFF1C1C1E).copy(alpha = 0.65f))
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(onDragStart = { drag = 0f }, onDragEnd = { drag = 0f }) { _, dx ->
+                    drag += dx
+                    if (abs(drag) > 32.dp.toPx()) {
+                        onInteract()
+                        val i = modes.indexOf(engine.mode) + if (drag < 0) 1 else -1
+                        if (i in modes.indices) { onTick(); engine.selectMode(modes[i]) }
+                        drag = 0f
+                    }
+                }
+            },
         contentAlignment = Alignment.Center
     ) {
-        // pil kaca indikator
-        Box(Modifier.width(itemW).height(34.dp).liquidGlass(RoundedCornerShape(17.dp)))
+        // indikator kaca yang meluncur di belakang teks aktif
+        Box(
+            Modifier.width(itemW - 8.dp).height(34.dp)
+                .graphicsLayer { translationX = (sel - center.value) * itemW.toPx() }
+                .background(Color.White.copy(0.20f), CircleShape)
+        )
         Row(
             Modifier.wrapContentWidth(Alignment.CenterHorizontally, unbounded = true)
-                .graphicsLayer { translationX = shift.value * itemW.toPx() }
+                .graphicsLayer { translationX = (((modes.size - 1) / 2f) - center.value) * itemW.toPx() }
         ) {
             modes.forEach { m ->
                 val isSel = m == engine.mode
-                val sc by animateFloatAsState(if (isSel) 1.08f else 0.9f, springUi(), label = "modeScale")
+                val sc by animateFloatAsState(if (isSel) 1.06f else 0.94f, ui(), label = "modeScale")
                 Box(
-                    Modifier.width(itemW).height(44.dp).clickable { onTick(); engine.selectMode(m) },
+                    Modifier.width(itemW).height(44.dp).clickable {
+                        onTick(); onInteract(); engine.selectMode(m)
+                    },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        m.label, color = if (isSel) Yellow else Color.White.copy(0.78f),
-                        fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp,
+                        m.label, color = if (isSel) Yellow else Color.White.copy(0.82f),
+                        fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.3.sp, maxLines = 1,
                         modifier = Modifier.graphicsLayer { scaleX = sc; scaleY = sc }
                     )
                 }
@@ -509,21 +585,21 @@ private fun ModeWheel(engine: CameraEngine, onTick: () -> Unit) {
 
 private data class Chip(val label: String, val kind: Int, val z: Float, val camId: String?, val key: Float)
 
+/** Pil lensa 0.6x / 1x / 2x (selalu tampil), aktif = 34.dp kuning di atas kaca putih 0.22. */
 @Composable
 private fun ZoomChips(engine: CameraEngine, onTick: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val ultraLabel = if (engine.defMinZ < 0.95f) fmt(engine.defMinZ) else fmt(engine.ultra?.ratio ?: 0.6f)
-    val ultraKey = if (engine.defMinZ < 0.95f) engine.defMinZ else (engine.ultra?.ratio ?: 0.6f)
+    val ultraRatio = if (engine.defMinZ < 0.95f) engine.defMinZ else (engine.ultra?.ratio ?: 0.6f)
     val front = engine.facing == CameraSelector.LENS_FACING_FRONT
     val chips = buildList<Chip> {
-        if (!front) add(Chip(ultraLabel, 0, ultraKey, null, ultraKey))   // 0.6x SELALU tampil
-        add(Chip("1×", 1, 1f, null, 1f))
-        add(Chip("2×", 2, 2f, null, 2f))
+        if (!front) add(Chip(fmt(ultraRatio) + "x", 0, ultraRatio, null, ultraRatio))
+        add(Chip("1x", 1, 1f, null, 1f))
+        add(Chip("2x", 2, 2f, null, 2f))
         val t = engine.teleRatio
-        if (!front && t != null && t >= 2.5f) add(Chip(fmt(t) + "×", 2, t, null, t))
+        if (!front && t != null && t >= 2.5f) add(Chip(fmt(t) + "x", 2, t, null, t))
         engine.customLenses.filter { it.front == front }.forEach { l ->
             val n = l.label.toFloatOrNull()
-            add(Chip(if (n != null) "${l.label}×" else l.label, 3, 1f, l.id, n ?: 1f))
+            add(Chip(if (n != null) "${l.label}x" else l.label, 3, 1f, l.id, n ?: 1f))
         }
     }.sortedBy { it.key }
 
@@ -534,39 +610,42 @@ private fun ZoomChips(engine: CameraEngine, onTick: () -> Unit) {
     }
 
     Row(
-        Modifier.liquidGlass(RoundedCornerShape(50)).padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically
+        Modifier.liquidGlass(RoundedCornerShape(50)).padding(horizontal = 4.dp, vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically
     ) {
         chips.forEach { c ->
             val sel = c == selected
-            val sz by animateFloatAsState(if (sel) 52f else 44f, springUi(), label = "chip")
-            val ts by animateFloatAsState(if (sel) 1.18f else 1f, springUi(), label = "chipText")
+            val sz by animateDpAsState(if (sel) 34.dp else 28.dp, ui(), label = "chip")
+            val ts by animateFloatAsState(if (sel) 1.12f else 1f, ui(), label = "chipText")
             Box(
-                Modifier.size(sz.dp).clip(CircleShape)
-                    .background(if (sel) Color(0x80100A1E) else Color.Transparent)
-                    .clickable {
-                        onTick()
-                        scope.launch {
-                            when (c.kind) {
-                                0 -> engine.switchToUltrawide()
-                                3 -> c.camId?.let { engine.useCamera(it) }
-                                else -> {
-                                    if (engine.activeCamId != null || engine.physicalOverride != null) {
-                                        engine.switchToMain(); delay(350)
-                                    }
-                                    engine.smoothZoomTo(c.z)
+                Modifier.size(40.dp).clip(CircleShape).clickable {
+                    onTick()
+                    scope.launch {
+                        when (c.kind) {
+                            0 -> engine.switchToUltrawide()
+                            3 -> c.camId?.let { engine.useCamera(it) }
+                            else -> {
+                                if (engine.activeCamId != null || engine.physicalOverride != null) {
+                                    engine.switchToMain(); delay(350)
                                 }
+                                engine.smoothZoomTo(c.z)
                             }
                         }
-                    },
+                    }
+                },
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    if (sel && (c.kind == 1 || c.kind == 2) && abs(c.z - engine.zoom) > 0.05f) fmt(engine.zoom) + "×" else c.label,
-                    color = if (sel) Yellow else Color.White,
-                    fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.graphicsLayer { scaleX = ts; scaleY = ts }
-                )
+                Box(
+                    Modifier.size(sz).background(if (sel) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (sel && (c.kind == 1 || c.kind == 2) && abs(c.z - engine.zoom) > 0.05f) fmt(engine.zoom) + "x" else c.label,
+                        color = if (sel) Yellow else Color.White,
+                        fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, maxLines = 1,
+                        modifier = Modifier.graphicsLayer { scaleX = ts; scaleY = ts }
+                    )
+                }
             }
         }
     }
@@ -582,9 +661,9 @@ private fun Shutter(engine: CameraEngine, onClick: () -> Unit) {
     val rec = engine.recordingNow
     val videoMode = engine.mode.isVideo
     var pressed by remember { mutableStateOf(false) }
-    val press by animateFloatAsState(if (pressed) 0.92f else 1f, springUi(), label = "press")
-    val inner by animateDpAsState(if (rec) 30.dp else 62.dp, springUi(), label = "inner")
-    val corner by animateDpAsState(if (rec) 10.dp else 31.dp, springUi(), label = "corner")
+    val press by animateFloatAsState(if (pressed) 0.92f else 1f, ui(), label = "press")
+    val inner by animateDpAsState(if (rec) 28.dp else 62.dp, ui(), label = "inner")
+    val corner by animateDpAsState(if (rec) 8.dp else 31.dp, ui(), label = "corner")
     Box(
         Modifier.size(78.dp).graphicsLayer { scaleX = press; scaleY = press }.liquidGlass(CircleShape)
             .pointerInput(Unit) {
@@ -595,7 +674,7 @@ private fun Shutter(engine: CameraEngine, onClick: () -> Unit) {
         Box(
             Modifier.size(inner).clip(RoundedCornerShape(corner)).background(
                 if (videoMode || rec) Brush.radialGradient(listOf(Color(0xFFFF6B60), Red, Color(0xFFD62B20)))
-                else Brush.radialGradient(listOf(Color.White, Color(0xFFF2F2F6), Color(0xFFD9D9E3)))
+                else Brush.radialGradient(listOf(Color.White, Color(0xFFF7F7FA), Color(0xFFDCDCE6)))
             )
         )
     }
@@ -611,9 +690,12 @@ private fun Thumb(uri: Uri?, onClick: () -> Unit) {
             loadThumb(ctx, Media(uri, vid, "", 0, null), 160)
         }
     }
-    Box(Modifier.size(48.dp).liquidGlass(CircleShape).padding(2.dp).clip(CircleShape)
-        .background(Brush.linearGradient(listOf(Color(0xFFFFD29A), Color(0xFFD9627A), Color(0xFF2A2250))))
-        .clickable { onClick() }) {
+    Box(
+        Modifier.size(48.dp).clip(CircleShape)
+            .background(Brush.linearGradient(listOf(Color(0xFFFFD29A), Color(0xFFD9627A), Color(0xFF2A2250))))
+            .border(1.dp, Brush.linearGradient(0f to Color.White.copy(0.65f), 0.5f to Color.White.copy(0.05f), 1f to Color.White.copy(0.30f)), CircleShape)
+            .clickable { onClick() }
+    ) {
         bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
     }
 }
@@ -703,12 +785,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             ChoiceRow("Ukuran foto", engine.ratio.label) {
                 engine.ratio = Ratio.values()[(engine.ratio.ordinal + 1) % Ratio.values().size]; engine.bind()
             }
-            ChoiceRow("Kualitas video", listOf("HD 720p", "FHD 1080p", "4K")[engine.videoQuality]) {
-                engine.videoQuality = (engine.videoQuality + 1) % 3; engine.bind()
-            }
-            ChoiceRow("Frame rate video", "${engine.videoFps} fps") {
-                engine.videoFps = if (engine.videoFps == 30) 60 else 30; engine.bind()
-            }
+            ChoiceRow("Format video", formatLabel(engine)) { engine.cycleVideoFormat() }
             ChoiceRow("Kecepatan kedip flash", listOf("Pelan", "Sedang", "Cepat")[engine.flashSpeed]) {
                 engine.flashSpeed = (engine.flashSpeed + 1) % 3
             }
@@ -719,6 +796,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
                 engine.stabMode = StabMode.values()[(engine.stabMode.ordinal + 1) % StabMode.values().size]; engine.bind()
             }
             ToggleRow("Balik arah kompensasi gyro", engine.gyroInvert) { engine.gyroInvert = it }
+            ChoiceRow("Rotasi output GL", if (engine.fxRotation < 0) "Otomatis" else "${engine.fxRotation}°") { engine.cycleFxRotation() }
             Text(
                 "Didukung HP: OIS ${if (engine.hasOis) "ya" else "tidak"} · mode EIS: " +
                     engine.stabModes.joinToString(",").ifEmpty { "-" },
@@ -728,11 +806,20 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
                 "Aktif di kamera: ${engine.stabDiag} · terpasang: ${if (engine.stabActive) "ya" else "belum"}",
                 color = Color.White.copy(0.6f), fontSize = 12.sp
             )
+            Text("Pipeline: ${engine.stabPipeline}", color = Color.White.copy(0.6f), fontSize = 12.sp)
             Text(
-                "EIS=2 berarti preview stabilization aktif. GYRO+ = EIS hardware + gyro virtual crop 1.12× di viewfinder. " +
-                    "Kalau gerakan kompensasi terasa berlawanan, aktifkan \"Balik arah\".",
+                "Gyro dikompensasi di pipeline OpenGL sehingga preview dan file video ikut stabil. " +
+                    "Kalau arah terasa terbalik, aktifkan \"Balik arah\"; kalau sumbu tertukar, ubah \"Rotasi output GL\".",
                 color = Color.White.copy(0.4f), fontSize = 11.sp
             )
+
+            SectionTitle("Bokeh & gaya warna")
+            Text(
+                "Sumber bokeh: ${engine.bokehSource} · bawaan HP: ${if (engine.bokehAvailable) "tersedia" else "tidak tersedia"}",
+                color = Color.White.copy(0.6f), fontSize = 12.sp
+            )
+            ChoiceRow("Aperture bokeh", CameraEngine.apertureNames[engine.bokehLevel]) { engine.cycleBokeh() }
+            ChoiceRow("Gaya warna", CameraEngine.styleNames[engine.styleIdx]) { engine.setStyle(engine.styleIdx + 1) }
 
             SectionTitle("Lensa ultrawide")
             Text(
@@ -748,11 +835,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             ChoiceRow("Uji pindah ke ultrawide", "Jalankan") { scope.launch { engine.switchToUltrawide() } }
             LensManager(engine)
 
-            Text(
-                "Bokeh potret: " + if (engine.bokehAvailable) "didukung" else "tidak didukung HP ini",
-                color = Color.White.copy(0.6f), fontSize = 12.sp
-            )
-            Text("uiCam beta v0.1.4", color = Color.White.copy(0.4f), fontSize = 12.sp)
+            Text("uiCam beta v0.1.5", color = Color.White.copy(0.4f), fontSize = 12.sp)
         }
     }
 }

@@ -32,7 +32,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         engine = CameraEngine(this)
-        gyro = GyroStab(this)
+        gyro = engine.gyro   // satu sensor gyro untuk pipeline OpenGL
 
         val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT <= 28) perms += Manifest.permission.WRITE_EXTERNAL_STORAGE
@@ -51,6 +51,9 @@ class MainActivity : ComponentActivity() {
             else Box(Modifier.fillMaxSize().background(Color.Black))
         }
     }
+
+    override fun onPause() { super.onPause(); if (::engine.isInitialized) engine.onPause() }
+    override fun onResume() { super.onResume(); if (::engine.isInitialized) engine.onResume() }
 
     // Tombol volume = shutter
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {

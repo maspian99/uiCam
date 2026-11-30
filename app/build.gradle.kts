@@ -11,8 +11,8 @@ android {
         applicationId = "com.uicam.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 5
-        versionName = "beta v0.1.4"
+        versionCode = 6
+        versionName = "beta v0.1.5"
     }
     buildTypes {
         release {
@@ -43,6 +43,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("androidx.profileinstaller:profileinstaller:1.3.1")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 
     val camerax = "1.4.0"
     implementation("androidx.camera:camera-core:$camerax")
