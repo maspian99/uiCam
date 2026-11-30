@@ -322,13 +322,14 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(Modifier.weight(1f).height(44.dp), contentAlignment = Alignment.CenterStart) {
-                AnimatedVisibility(visible = engine.mode.isVideo, enter = fadeIn(ui()), exit = fadeOut(ui())) {
-                    Text(
-                        formatLabel(engine), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { tick(); engine.cycleVideoFormat() }
-                            .padding(horizontal = 6.dp, vertical = 8.dp)
-                    )
-                }
+                val badgeAlpha by animateFloatAsState(if (engine.mode.isVideo) 1f else 0f, ui(), label = "badge")
+                Text(
+                    formatLabel(engine), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.graphicsLayer { alpha = badgeAlpha }
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = engine.mode.isVideo) { tick(); engine.cycleVideoFormat() }
+                        .padding(horizontal = 6.dp, vertical = 8.dp)
+                )
                 if (engine.recordingNow)
                     Text("● REC", color = Red, fontWeight = FontWeight.Bold, fontSize = 13.sp,
                         modifier = Modifier.padding(start = 6.dp))
