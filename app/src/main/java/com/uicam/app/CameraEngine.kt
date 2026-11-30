@@ -26,6 +26,7 @@ import android.provider.MediaStore
 import android.util.Range
 import android.util.Rational
 import android.view.Surface
+import android.view.TextureView
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -170,6 +171,14 @@ class CameraEngine(private val ctx: Context) {
     var message by mutableStateOf<String?>(null)
     val customLenses = mutableStateListOf<CustomLens>()
 
+    /** Jalur D: kamera Camera2 langsung (tanpa CameraX) untuk lensa tersembunyi vendor. */
+    val directView = TextureView(ctx)
+    var directActive by mutableStateOf(false)
+    private var direct: DirectCamera? = null
+    private var fxFocalEq = 26f
+    private var fxTsRealtime = true
+    private var torchError: String? = null
+
     // ---------- kemampuan HP ----------
     var hasOis by mutableStateOf(false)
     var hasEis by mutableStateOf(false)
@@ -192,7 +201,7 @@ class CameraEngine(private val ctx: Context) {
     val stabLabel get() = if (hardwareStab) "Stabilizer+" else "Stabilizer"
     val effectiveFps get() = if (mode == Mode.SLOMO) 60 else videoFps
     val onUltra: Boolean
-        get() = physicalOverride != null ||
+        get() = directActive || physicalOverride != null ||
             (activeCamId != null && activeCamId == ultra?.id) ||
             (activeCamId == null && zoom < 0.95f)
 
@@ -207,6 +216,7 @@ class CameraEngine(private val ctx: Context) {
     init {
         load()
         gyro.invertProvider = { gyroInvert }
+        directView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> direct?.applyTransform(directView) }
     }
 
     // ---------- simpan / muat setelan ----------
@@ -270,8 +280,15 @@ class CameraEngine(private val ctx: Context) {
         }, main)
     }
 
-    fun onPause() { gyro.stop() }
-    fun onResume() { if (swStabNow) gyro.start() }
+    private var resumeDirect = false
+    fun onPause() {
+        gyro.stop()
+        if (directActive) { resumeDirect = true; closeDirect() }
+    }
+    fun onResume() {
+        if (resumeDirect) { resumeDirect = false; bind() }
+        else if (swStabNow) gyro.start()
+    }
 
     // ---------- pemindaian kamera ----------
     private fun chars(cm: CameraManager, id: String) = cm.getCameraCharacteristics(id)
@@ -348,7 +365,7 @@ class CameraEngine(private val ctx: Context) {
             val ce = cand.eq
             val me = mainL?.eq
             val r = if (ce != null && me != null) (ce / me).coerceIn(0.4f, 0.9f) else 0.6f
-            ultra = UltraInfo(cand.id, cand.openable, cand.parent ?: defId, r)
+            ultra = UltraInfo(cand.id, cand.openable, cand.parent, r)
         }
         teleRatio = null
         val mainEq = mainL?.eq
@@ -364,6 +381,9 @@ class CameraEngine(private val ctx: Context) {
             chars(cm, it).get(CameraCharacteristics.LENS_FACING) == want
         } ?: return
         val ch = chars(cm, activeCamId ?: defId)
+        fxFocalEq = eqOf(ch) ?: 26f
+        fxTsRealtime = ch.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
         stabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.toList() ?: emptyList()
         hasEis = 1 in stabModes
         hasOis = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(1) == true
@@ -472,6 +492,7 @@ class CameraEngine(private val ctx: Context) {
         val p = provider ?: return false
         val o = owner ?: return false
         save()
+        closeDirect()
         detect()
         p.unbindAll()
         releaseFx()
@@ -537,7 +558,7 @@ class CameraEngine(private val ctx: Context) {
         fun makeFx(withVideo: Boolean): GyroEffect? {
             if (!needFx) return null
             fxProc?.release()
-            val proc = GyroSurfaceProcessor(gyro, front, swStab, softBokeh, fxRotation)
+            val proc = GyroSurfaceProcessor(gyro, front, swStab, softBokeh, fxRotation, fxFocalEq, fxTsRealtime) { zoom }
             fxProc = proc
             proc.blurRadius = radiusFor(bokehLevel)
             proc.setStyle(styleMatrix(styleIdx))
@@ -628,6 +649,10 @@ class CameraEngine(private val ctx: Context) {
                     camera?.cameraControl?.setExposureCompensationIndex(exposureIndex.coerceIn(expMin, expMax))
             }
 
+            camera?.cameraInfo?.let { hasFlash = it.hasFlashUnit() }
+            if (stabLevel == StabLevel.EIS && !mode.isVideo && !prevOk && !swStab && message == null)
+                message = "EIS hardware HP ini hanya bekerja saat MEREKAM VIDEO (mode EIS: ${stabModes.joinToString(",")}). " +
+                    "Untuk preview dan foto pakai GYRO+."
             // sensor gyro hanya hidup bila pipeline OpenGL menstabilkan
             swStabNow = swStab && fxProc != null
             if (swStabNow) gyro.start() else gyro.stop()
@@ -658,7 +683,8 @@ class CameraEngine(private val ctx: Context) {
 
     // ---------- lensa: Jalur A / B / C ----------
     fun switchToMain() {
-        if (activeCamId != null || physicalOverride != null) {
+        if (directActive || activeCamId != null || physicalOverride != null) {
+            closeDirect()
             activeCamId = null
             physicalOverride = null
             bind()
@@ -666,20 +692,25 @@ class CameraEngine(private val ctx: Context) {
     }
 
     fun useCamera(id: String?) {
+        closeDirect()
         physicalOverride = null
         activeCamId = id
         if (!bind() && id != null) { activeCamId = null; bind() }
     }
 
-    /** Jalur A (zoom logis) -> Jalur B (Camera ID via CameraX) -> Jalur C (physical camera). Gagal = toast diagnostik. */
+    /**
+     * Jalur A (zoom logis) -> B (Camera ID via CameraX) -> C (physical camera di logical camera)
+     * -> D (buka ID langsung lewat Camera2). Tiap jalur diverifikasi: preview harus benar-benar
+     * mengalir, kalau tidak jalur dibatalkan (tidak ada lagi layar hitam). Gagal = toast diagnostik.
+     */
     suspend fun switchToUltrawide() {
         // Jalur A
-        if (activeCamId == null && physicalOverride == null && defMinZ < 0.99f) {
+        if (!directActive && activeCamId == null && physicalOverride == null && defMinZ < 0.99f) {
             smoothZoomTo(defMinZ)
             return
         }
-        if (activeCamId != null || physicalOverride != null) {
-            activeCamId = null; physicalOverride = null; bind(); delay(350)
+        if (directActive || activeCamId != null || physicalOverride != null) {
+            closeDirect(); activeCamId = null; physicalOverride = null; bind(); delay(350)
             if (defMinZ < 0.99f) { smoothZoomTo(defMinZ); return }
         }
         val u = ultra
@@ -690,17 +721,17 @@ class CameraEngine(private val ctx: Context) {
         // Jalur B
         if (u.openable) {
             activeCamId = u.id
-            if (bind()) { zoom = 1f; return }
-            activeCamId = null
+            if (bind() && awaitStreaming()) { zoom = 1f; return }
+            activeCamId = null; bind()
         }
-        // Jalur C
-        if (Build.VERSION.SDK_INT >= 28) {
+        // Jalur C (hanya bila benar-benar anak fisik dari kamera logis)
+        if (Build.VERSION.SDK_INT >= 28 && u.parent != null) {
             physicalOverride = u.id
-            if (bind()) return
-            physicalOverride = null
+            if (bind() && awaitStreaming()) return
+            physicalOverride = null; bind()
         }
-        bind()
-        message = "Semua jalur ultrawide ditolak HP/vendor. Kamera yang terbaca:\n$lensDump"
+        // Jalur D
+        if (openDirect(u.id)) return
     }
 
     fun addLens(label: String, id: String, front: Boolean) {
@@ -721,6 +752,7 @@ class CameraEngine(private val ctx: Context) {
     fun flip() {
         facing = if (facing == CameraSelector.LENS_FACING_BACK)
             CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+        closeDirect()
         activeCamId = null
         physicalOverride = null
         bind()
@@ -825,6 +857,7 @@ class CameraEngine(private val ctx: Context) {
     // ---------- shutter ----------
     suspend fun shutter() {
         if (recordingNow) { if (tlRunning) tlRunning = false else stopVideo(); return }
+        if (directActive) { directPhoto(); return }
         if (mode == Mode.TIMELAPSE) { timelapse(); return }
         if (mode.isVideo) {
             if (videoCapture == null) {
@@ -838,6 +871,72 @@ class CameraEngine(private val ctx: Context) {
             countdown = 0
         }
         if (imageCapture == null && mode == Mode.PORTRAIT) portraitSnapshot() else photo()
+    }
+
+    private suspend fun directPhoto() {
+        val dc = direct ?: return
+        if (mode.isVideo) { message = "Video belum didukung di jalur ultrawide langsung; pakai mode PHOTO."; return }
+        if (timer > 0) { for (i in timer downTo 1) { countdown = i; delay(1000) }; countdown = 0 }
+        val uri = suspendCancellableCoroutine<Uri?> { c -> dc.capture { u -> handler.post { if (c.isActive) c.resume(u) } } }
+        if (uri != null) lastUri = uri else message = "Gagal menyimpan foto ultrawide"
+    }
+
+    fun closeDirect() {
+        if (!directActive) return
+        direct?.close()
+        directActive = false
+    }
+
+    /** Jalur D: buka Camera ID langsung lewat Camera2. Mengembalikan true bila preview berjalan. */
+    suspend fun openDirect(id: String): Boolean {
+        val p = provider ?: return false
+        p.unbindAll()
+        releaseFx()
+        gyro.stop()
+        swStabNow = false
+        activeCamId = null
+        physicalOverride = null
+        directActive = true
+        var waited = 0
+        while (!directView.isAvailable && waited < 2500) { delay(50); waited += 50 }
+        if (!directView.isAvailable) {
+            directActive = false; bind()
+            message = "TextureView ultrawide tidak siap."
+            return false
+        }
+        val dc = direct ?: DirectCamera(ctx).also { direct = it }
+        val res = suspendCancellableCoroutine<Pair<Boolean, String>> { c ->
+            dc.open(id, directView, facing == CameraSelector.LENS_FACING_FRONT) { ok, msg ->
+                handler.post { if (c.isActive) c.resume(ok to msg) }
+            }
+        }
+        if (!res.first) {
+            dc.close()
+            directActive = false
+            bind()
+            message = "Jalur D (Camera2 langsung) ID $id ditolak: ${res.second}\nKamera terbaca:\n$lensDump"
+            return false
+        }
+        dc.applyTransform(directView)
+        zoom = 1f
+        return true
+    }
+
+    /** Ringkasan pipeline GL + gyro untuk diagnostik di Setelan. */
+    fun fxStats(): String {
+        val pr = fxProc
+        return if (pr == null) "GL: tidak aktif · ${gyro.debug()}"
+        else "GL: aktif, frame=${pr.frames}, output=${pr.outCount} · ${gyro.debug()}"
+    }
+
+    private suspend fun awaitStreaming(timeoutMs: Long = 2500): Boolean {
+        delay(300)
+        var w = 300L
+        while (w < timeoutMs) {
+            if (previewView.previewStreamState.value == PreviewView.StreamState.STREAMING) return true
+            delay(100); w += 100
+        }
+        return false
     }
 
     /** Time-lapse: foto otomatis tiap 2 detik sampai rana ditekan lagi (tersimpan sebagai IMG_TL_*). */
@@ -859,14 +958,36 @@ class CameraEngine(private val ctx: Context) {
 
     private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
+    private fun torch(on: Boolean) {
+        val f = camera?.cameraControl?.enableTorch(on) ?: return
+        f.addListener({
+            try { f.get(); torchError = null }
+            catch (e: Exception) { torchError = (e.cause?.message ?: e.message ?: "gagal") }
+        }, main)
+    }
+
+    /** Uji flash: nyalakan torch 1,5 detik dan laporkan hasilnya. */
+    suspend fun testFlash() {
+        val c = camera
+        if (c == null) { message = "Kamera belum siap"; return }
+        val unit = c.cameraInfo.hasFlashUnit()
+        torchError = null
+        torch(true)
+        delay(1500)
+        val st = c.cameraInfo.torchState.value
+        torch(false)
+        delay(300)
+        message = "Uji flash: unit=${if (unit) "ada" else "TIDAK ada"}, torchState=$st" +
+            (torchError?.let { ", error=$it" } ?: "")
+    }
+
     private suspend fun blinkFlash() {
         val on = longArrayOf(450L, 280L, 120L)[flashSpeed.coerceIn(0, 2)]
         val off = longArrayOf(350L, 220L, 90L)[flashSpeed.coerceIn(0, 2)]
         if (facing == CameraSelector.LENS_FACING_BACK && hasFlash) {
-            repeat(3) {
-                camera?.cameraControl?.enableTorch(true); delay(on)
-                camera?.cameraControl?.enableTorch(false); delay(off)
-            }
+            torchError = null
+            repeat(3) { torch(true); delay(on); torch(false); delay(off) }
+            torchError?.let { message = "Torch gagal menyala: $it" }
         } else {
             repeat(2) { screenFlash = true; delay(on); screenFlash = false; delay(off) }
         }
@@ -906,7 +1027,7 @@ class CameraEngine(private val ctx: Context) {
         }
         if (!back && flash == FlashMode.ON) screenFlash = true
 
-        val isLive = live && videoCapture != null
+        val isLive = live && videoCapture != null && !(flash != FlashMode.OFF && back && hasFlash)
         val name = (if (isLive) "LIVE_" else "IMG_") + stamp()
         var liveRec: Recording? = null
         if (isLive) {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.uicam.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 6
-        versionName = "beta v0.1.5"
+        versionCode = 7
+        versionName = "beta v0.1.6"
     }
     buildTypes {
         release {

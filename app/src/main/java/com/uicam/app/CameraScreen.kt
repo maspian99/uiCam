@@ -291,6 +291,7 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
                     if (engine.facing == CameraSelector.LENS_FACING_FRONT && !engine.mirrorFront) scaleX = -1f
                 }
             )
+            if (engine.directActive) AndroidView(factory = { engine.directView }, modifier = Modifier.fillMaxSize())
             if (engine.grid) GridOverlay()
             if (engine.levelOn) LevelOverlay({ level.roll }, isLevel)
             Box(
@@ -626,7 +627,7 @@ private fun ZoomChips(engine: CameraEngine, onTick: () -> Unit) {
                             0 -> engine.switchToUltrawide()
                             3 -> c.camId?.let { engine.useCamera(it) }
                             else -> {
-                                if (engine.activeCamId != null || engine.physicalOverride != null) {
+                                if (engine.directActive || engine.activeCamId != null || engine.physicalOverride != null) {
                                     engine.switchToMain(); delay(350)
                                 }
                                 engine.smoothZoomTo(c.z)
@@ -764,6 +765,8 @@ private fun FocusExposureSlider(engine: CameraEngine, p: Offset, onTouch: () -> 
 @Composable
 private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
+    var dbg by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { while (true) { dbg = engine.fxStats(); delay(500) } }
     Column(
         modifier.fillMaxWidth().imePadding().padding(12.dp).navigationBarsPadding()
             .clip(RoundedCornerShape(28.dp)).background(Color(0xE61C1C1E))
@@ -808,11 +811,18 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
                 color = Color.White.copy(0.6f), fontSize = 12.sp
             )
             Text("Pipeline: ${engine.stabPipeline}", color = Color.White.copy(0.6f), fontSize = 12.sp)
+            Text(dbg, color = Color(0xFF7DD3FC), fontSize = 11.sp)
             Text(
                 "Gyro dikompensasi di pipeline OpenGL sehingga preview dan file video ikut stabil. " +
                     "Kalau arah terasa terbalik, aktifkan \"Balik arah\"; kalau sumbu tertukar, ubah \"Rotasi output GL\".",
                 color = Color.White.copy(0.4f), fontSize = 11.sp
             )
+
+            SectionTitle("Flash")
+            Text("Unit flash terdeteksi: ${if (engine.hasFlash) "ya" else "TIDAK"}", color = Color.White.copy(0.6f), fontSize = 12.sp)
+            ChoiceRow("Uji flash", "Nyalakan 1,5 dtk") { scope.launch { engine.testFlash() } }
+            Text("Saat flash ON, Live Photo dilewati untuk foto itu (flash tidak bisa bersamaan dengan rekaman).",
+                color = Color.White.copy(0.4f), fontSize = 11.sp)
 
             SectionTitle("Bokeh & gaya warna")
             Text(
@@ -834,9 +844,12 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             )
             Text(engine.lensDump.ifEmpty { "Belum ada data kamera" }, color = Color.White.copy(0.6f), fontSize = 11.sp)
             ChoiceRow("Uji pindah ke ultrawide", "Jalankan") { scope.launch { engine.switchToUltrawide() } }
+            ChoiceRow("Uji buka langsung (Camera2)", "ID ${engine.ultra?.id ?: "-"}") {
+                scope.launch { engine.ultra?.let { engine.openDirect(it.id) } }
+            }
             LensManager(engine)
 
-            Text("uiCam beta v0.1.5", color = Color.White.copy(0.4f), fontSize = 12.sp)
+            Text("uiCam beta v0.1.6", color = Color.White.copy(0.4f), fontSize = 12.sp)
         }
     }
 }

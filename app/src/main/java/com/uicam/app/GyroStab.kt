@@ -39,55 +39,52 @@ import kotlin.math.sin
 // =====================================================================================
 
 /**
- * Membaca TYPE_GAME_ROTATION_VECTOR (bebas drift magnetik; cadangan TYPE_GYROSCOPE) pada
- * SENSOR_DELAY_FASTEST. Sudut kasar (yaw/pitch/roll) diikuti pegas teredam kritis (low-pass);
- * selisih sudut mentah - sudut terhaluskan = guncangan tangan.
- * Keluaran: nx, ny (fraksi lebar/tinggi layar), roll (derajat). Dipakai [GyroSurfaceProcessor]
- * sehingga kompensasi masuk ke frame preview DAN frame yang dikirim ke Recorder.
+ * Stabilisasi gyro fisika murni di sumbu perangkat (portrait):
+ *  - TYPE_GYROSCOPE pada SENSOR_DELAY_FASTEST, kecepatan sudut diintegrasi jadi sudut tiap sumbu.
+ *  - Pegas teredam kritis (low-pass) mengikuti sudut; guncangan = sudut - sudut terhaluskan.
+ *  - Riwayat 512 sampel (timestamp, guncangan) disimpan supaya tiap frame kamera memakai guncangan
+ *    PADA WAKTU FRAME ITU (sinkron timestamp), bukan nilai terbaru, seperti EIS sungguhan.
+ * Sumbu: [0] = X (pitch), [1] = Y (yaw), [2] = Z (roll), semua dalam radian.
  */
 class GyroStab(ctx: Context) : SensorEventListener {
     companion object {
         const val OVERSCAN = 1.12f
-        const val MAX_SHIFT = 0.055f   // (OVERSCAN - 1) / 2 dikurangi margin
+        private const val N = 512
     }
 
     private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val sensor: Sensor? =
-        sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR) ?: sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-    private val useRotVec = sensor?.type == Sensor.TYPE_GAME_ROTATION_VECTOR
+    private val sensor: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
-    var nx by mutableFloatStateOf(0f)
-    var ny by mutableFloatStateOf(0f)
-    var roll by mutableFloatStateOf(0f)
     @Volatile var invert = false
     @Volatile var invertProvider: () -> Boolean = { false }
+    @Volatile var rateHz = 0
 
     val available get() = sensor != null
 
-    private val rm = FloatArray(9)
-    private val rm2 = FloatArray(9)
-    private val ori = FloatArray(3)
-    private val raw = FloatArray(3)       // yaw, pitch, roll (rad)
+    private val tsBuf = LongArray(N)
+    private val bx = FloatArray(N)
+    private val by = FloatArray(N)
+    private val bz = FloatArray(N)
+    private var head = 0
+    private var count = 0
+
+    private val theta = FloatArray(3)
     private val smooth = FloatArray(3)
     private val vel = FloatArray(3)
     private var last = 0L
-    private var lastOut = 0L
-    private var primed = false
     private var running = false
-    private var fx = 0f
-    private var fy = 0f
-    private var fr = 0f
+    private var rateN = 0
+    private var rateT0 = 0L
 
-    // frekuensi alami pegas peredam (rad/s)
-    private val omega = 10f
-
-    private fun wrap(a: Float) = atan2(sin(a), cos(a))
+    // frekuensi alami pegas peredam (rad/s) ~ 2.9 Hz: getaran tangan diredam, gerakan sengaja lolos
+    private val omega = 18f
 
     fun start() {
         if (running) return
         running = true
-        last = 0L; lastOut = 0L; primed = false
-        raw.fill(0f); smooth.fill(0f); vel.fill(0f); fx = 0f; fy = 0f; fr = 0f
+        last = 0L; rateN = 0; rateT0 = 0L
+        theta.fill(0f); smooth.fill(0f); vel.fill(0f)
+        synchronized(this) { head = 0; count = 0 }
         sensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
     }
 
@@ -95,50 +92,54 @@ class GyroStab(ctx: Context) : SensorEventListener {
         if (!running) return
         running = false
         sm.unregisterListener(this)
-        nx = 0f; ny = 0f; roll = 0f
+        rateHz = 0
     }
 
     override fun onSensorChanged(e: SensorEvent) {
         val dt = if (last == 0L) 0.005f else ((e.timestamp - last) / 1_000_000_000f).coerceIn(0.0005f, 0.05f)
         last = e.timestamp
-
-        if (useRotVec) {
-            SensorManager.getRotationMatrixFromVector(rm, e.values)
-            SensorManager.remapCoordinateSystem(rm, SensorManager.AXIS_X, SensorManager.AXIS_Z, rm2)
-            SensorManager.getOrientation(rm2, ori)
-            raw[0] = ori[0]; raw[1] = ori[1]; raw[2] = ori[2]
-        } else {
-            raw[0] = wrap(raw[0] + e.values[2] * dt)
-            raw[1] = wrap(raw[1] + e.values[0] * dt)
-            raw[2] = wrap(raw[2] + e.values[1] * dt)
-        }
-        if (!primed) { for (i in 0..2) smooth[i] = raw[i]; primed = true }
-
-        // pegas teredam kritis: smooth mengejar raw dengan lembut
         for (i in 0..2) {
-            val err = wrap(raw[i] - smooth[i])
+            theta[i] += e.values[i] * dt
+            val err = theta[i] - smooth[i]
             val acc = omega * omega * err - 2f * omega * vel[i]
             vel[i] += acc * dt
-            smooth[i] = wrap(smooth[i] + vel[i] * dt)
+            smooth[i] += vel[i] * dt
         }
-        val shakeYaw = wrap(raw[0] - smooth[0])
-        val shakePitch = wrap(raw[1] - smooth[1])
-        val shakeRoll = wrap(raw[2] - smooth[2])
-
-        val sg = if (invert != invertProvider()) -1f else 1f
-        fx += (shakeYaw * 0.71f * sg - fx) * 0.55f
-        fy += (shakePitch * 0.33f * sg - fy) * 0.55f
-        fr += (Math.toDegrees(shakeRoll.toDouble()).toFloat() * sg - fr) * 0.55f
-
-        if (e.timestamp - lastOut >= 4_000_000L) {   // ~250 Hz
-            lastOut = e.timestamp
-            nx = fx.coerceIn(-MAX_SHIFT, MAX_SHIFT)
-            ny = fy.coerceIn(-MAX_SHIFT, MAX_SHIFT)
-            roll = fr.coerceIn(-4f, 4f)
+        synchronized(this) {
+            tsBuf[head] = e.timestamp
+            bx[head] = theta[0] - smooth[0]
+            by[head] = theta[1] - smooth[1]
+            bz[head] = theta[2] - smooth[2]
+            head = (head + 1) % N
+            if (count < N) count++
         }
+        if (rateT0 == 0L) rateT0 = e.timestamp
+        rateN++
+        if (e.timestamp - rateT0 >= 1_000_000_000L) { rateHz = rateN; rateN = 0; rateT0 = e.timestamp }
     }
 
-    override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+    /** Guncangan (rad) pada waktu tsNs; tsNs <= 0 atau di luar riwayat = sampel terbaru. */
+    @Synchronized
+    fun at(tsNs: Long, out: FloatArray) {
+        if (count == 0) { out.fill(0f); return }
+        val latest = (head - 1 + N) % N
+        var idx = latest
+        if (tsNs > 0L && tsNs <= tsBuf[latest] + 200_000_000L) {
+            var steps = 0
+            while (steps < count - 1 && tsBuf[idx] > tsNs) { idx = (idx - 1 + N) % N; steps++ }
+        }
+        out[0] = bx[idx]; out[1] = by[idx]; out[2] = bz[idx]
+    }
+
+    @Synchronized
+    fun debug(): String {
+        if (count == 0) return "gyro: belum ada data (${if (available) "sensor ada" else "TIDAK ada sensor"})"
+        val l = (head - 1 + N) % N
+        return String.format(
+            java.util.Locale.US, "gyro %d Hz · guncangan X=%.2f° Y=%.2f° Z=%.2f°",
+            rateHz, Math.toDegrees(bx[l].toDouble()), Math.toDegrees(by[l].toDouble()), Math.toDegrees(bz[l].toDouble())
+        )
+    }
 }
 
 // =====================================================================================
@@ -164,8 +165,14 @@ class GyroSurfaceProcessor(
     private val front: Boolean,
     @Volatile var stab: Boolean,
     @Volatile var bokeh: Boolean,
-    private val rotationOverride: Int
+    private val rotationOverride: Int,
+    private val focalEq: Float,
+    private val tsRealtime: Boolean,
+    private val zoomProvider: () -> Float
 ) : SurfaceProcessor {
+    @Volatile var frames = 0L
+    @Volatile var outCount = 0
+    private val sh3 = FloatArray(3)
 
     private class Out(val surface: EGLSurface, val w: Int, val h: Int, val isPreview: Boolean, val rot: Int)
 
@@ -289,12 +296,14 @@ class GyroSurfaceProcessor(
             val surface = output.getSurface(executor) {
                 val o = outputs.remove(output)
                 if (o != null) try { EGL14.eglDestroySurface(eglDisplay, o.surface) } catch (_: Throwable) {}
+                outCount = outputs.size
                 output.close()
             }
             val es = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0)
             val isPreview = (output.targets and CameraEffect.PREVIEW) != 0
             val rot = if (rotationOverride >= 0) rotationOverride else rotationOf(output)
             outputs[output] = Out(es, output.size.width, output.size.height, isPreview, rot)
+            outCount = outputs.size
         }
     }
 
@@ -394,24 +403,34 @@ class GyroSurfaceProcessor(
 
     /**
      * Matriks stabilisasi di ruang UV output (kolom-mayor, 4x4).
-     * Translasi/rotasi dari gyro ada di ruang LAYAR (upright); diputar ke ruang buffer output
-     * sesuai rotasi output agar sumbu X/Y tepat. Overscan 1.12 menyisakan margin kompensasi.
+     * Fisika EIS: pergeseran piksel = -f * sudut guncangan, f = (fokus ekuivalen / 24mm) * lebar * zoom.
+     *  - back : yaw(Y) > 0 = kamera menoleh kiri -> gambar bergeser kanan -> kompensasi ke kiri
+     *           pitch(X) > 0 = kamera menengadah -> gambar turun -> kompensasi ke atas
+     *           roll(Z) > 0 = HP berputar CCW -> gambar berputar CW -> kompensasi CCW
+     *  - depan: ketiga arah dibalik (kamera menghadap pengguna, tampilan cermin).
+     * Guncangan diambil pada waktu frame (timestamp) dari riwayat gyro.
      */
-    private fun buildStab(w: Int, h: Int, rot: Int) {
+    private fun buildStab(w: Int, h: Int, rot: Int, ts: Long) {
         Matrix.setIdentityM(stabM, 0)
-        if (!stab) return
+        if (!stab || !gyro.available) return
+        gyro.at(if (tsRealtime) ts else -1L, sh3)
+        val sg = if (gyro.invert != gyro.invertProvider()) -1f else 1f
+        val fr = if (front) -1f else 1f
         val swap = rot == 90 || rot == 270
-        val sw = if (swap) h else w          // lebar layar dalam piksel
-        val sh = if (swap) w else h          // tinggi layar dalam piksel
-        val sx = gyro.nx * sw                 // geser konten (piksel layar)
-        val sy = gyro.ny * sh
+        val sw = (if (swap) h else w).toFloat()
+        val shh = (if (swap) w else h).toFloat()
+        val fpx = (focalEq / 24f) * zoomProvider().coerceAtLeast(0.5f) * sw
+        val lim = (GyroStab.OVERSCAN - 1f) / 2f - 0.01f
+        val sx = (-fpx * sh3[1] * sg * fr).coerceIn(-lim * sw, lim * sw)      // + = kanan
+        val sy = (-fpx * sh3[0] * sg * fr).coerceIn(-lim * shh, lim * shh)    // + = bawah
+        val rollCw = (-Math.toDegrees(sh3[2].toDouble()).toFloat() * sg * fr).coerceIn(-4f, 4f)
         val r = Math.toRadians(rot.toDouble())
         val c = cos(r).toFloat(); val s = sin(r).toFloat()
-        val ox = c * sx + s * sy              // putar vektor ke ruang buffer
+        val ox = c * sx + s * sy              // putar vektor ke ruang buffer output
         val oy = -s * sx + c * sy
         val tx = -ox / w                      // sampling bergeser berlawanan arah konten
         val ty = oy / h
-        val roll = if (swap || rot == 180) -gyro.roll else gyro.roll
+        val roll = if (swap || rot == 180) -rollCw else rollCw
         Matrix.translateM(stabM, 0, 0.5f + tx, 0.5f + ty, 0f)
         Matrix.scaleM(stabM, 0, 1f / GyroStab.OVERSCAN, 1f / GyroStab.OVERSCAN, 1f)
         Matrix.scaleM(stabM, 0, 1f / w, 1f / h, 1f)
@@ -435,12 +454,13 @@ class GyroSurfaceProcessor(
         try { st.updateTexImage() } catch (_: Throwable) { return }
         st.getTransformMatrix(texM)
         val ts = st.timestamp
+        frames++
         for ((out, info) in outputs) {
             EGL14.eglMakeCurrent(eglDisplay, info.surface, info.surface, eglContext)
             uploadMaskIfNeeded()
             GLES20.glViewport(0, 0, info.w, info.h)
             out.updateTransformMatrix(fin, texM)
-            buildStab(info.w, info.h, info.rot)
+            buildStab(info.w, info.h, info.rot, ts)
             buildMaskMat(info.rot)
             Matrix.multiplyMM(finalM, 0, fin, 0, stabM, 0)
             draw()
