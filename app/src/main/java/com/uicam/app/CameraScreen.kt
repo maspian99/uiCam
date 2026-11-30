@@ -849,7 +849,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             }
             LensManager(engine)
 
-            Text("uiCam beta v0.1.6", color = Color.White.copy(0.4f), fontSize = 12.sp)
+            Text("uiCam beta v0.1.7", color = Color.White.copy(0.4f), fontSize = 12.sp)
         }
     }
 }

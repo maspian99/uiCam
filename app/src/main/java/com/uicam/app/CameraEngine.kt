@@ -154,7 +154,7 @@ class CameraEngine(private val ctx: Context) {
     var videoFps by mutableIntStateOf(30)
     var flashSpeed by mutableIntStateOf(1)
     var styleIdx by mutableIntStateOf(0)         // 0 standar, 1 vivid, 2 hangat, 3 dingin, 4 mono, 5 dramatis
-    var bokehLevel by mutableIntStateOf(1)       // 0 f/1.4, 1 f/2.8, 2 f/5.6
+    var bokehLevel by mutableIntStateOf(2)       // 0 f/1.4 ... 5 f/16
     var zoom by mutableFloatStateOf(1f)
     var minZ by mutableFloatStateOf(1f)
     var maxZ by mutableFloatStateOf(1f)
@@ -174,6 +174,8 @@ class CameraEngine(private val ctx: Context) {
     /** Jalur D: kamera Camera2 langsung (tanpa CameraX) untuk lensa tersembunyi vendor. */
     val directView = TextureView(ctx)
     var directActive by mutableStateOf(false)
+    /** true selama sensor fisik berganti; UI memakainya untuk crossfade 120 ms. */
+    var lensSwitching by mutableStateOf(false)
     private var direct: DirectCamera? = null
     private var fxFocalEq = 26f
     private var fxTsRealtime = true
@@ -207,8 +209,8 @@ class CameraEngine(private val ctx: Context) {
 
     companion object {
         val styleNames = listOf("Standar", "Vivid", "Hangat", "Dingin", "Mono", "Dramatis")
-        val apertureNames = listOf("f/1.4", "f/2.8", "f/5.6")
-        fun radiusFor(level: Int) = floatArrayOf(0.030f, 0.018f, 0.009f)[level.coerceIn(0, 2)]
+        val apertureNames = listOf("f/1.4", "f/2", "f/2.8", "f/4", "f/8", "f/16")
+        fun radiusFor(level: Int) = floatArrayOf(0.036f, 0.027f, 0.019f, 0.013f, 0.007f, 0.003f)[level.coerceIn(0, 5)]
     }
 
     private var tlRunning = false
@@ -234,7 +236,7 @@ class CameraEngine(private val ctx: Context) {
         videoFps = prefs.getInt("fps", 30)
         flashSpeed = prefs.getInt("flashSpeed", 1)
         styleIdx = prefs.getInt("style", 0)
-        bokehLevel = prefs.getInt("bokeh", 1)
+        bokehLevel = prefs.getInt("bokeh", 2).coerceIn(0, 5)
         live = prefs.getBoolean("live", false)
         prefs.getString("lenses", "")?.split(";")?.filter { it.isNotBlank() }?.forEach {
             val p = it.split("|")
@@ -684,10 +686,12 @@ class CameraEngine(private val ctx: Context) {
     // ---------- lensa: Jalur A / B / C ----------
     fun switchToMain() {
         if (directActive || activeCamId != null || physicalOverride != null) {
+            lensSwitching = true
             closeDirect()
             activeCamId = null
             physicalOverride = null
             bind()
+            handler.postDelayed({ lensSwitching = false }, 250)
         }
     }
 
@@ -704,6 +708,11 @@ class CameraEngine(private val ctx: Context) {
      * mengalir, kalau tidak jalur dibatalkan (tidak ada lagi layar hitam). Gagal = toast diagnostik.
      */
     suspend fun switchToUltrawide() {
+        lensSwitching = true
+        try { switchToUltrawideInner() } finally { delay(120); lensSwitching = false }
+    }
+
+    private suspend fun switchToUltrawideInner() {
         // Jalur A
         if (!directActive && activeCamId == null && physicalOverride == null && defMinZ < 0.99f) {
             smoothZoomTo(defMinZ)
@@ -780,7 +789,7 @@ class CameraEngine(private val ctx: Context) {
     }
 
     fun cycleBokeh() {
-        bokehLevel = (bokehLevel + 1) % 3
+        bokehLevel = (bokehLevel + 1) % apertureNames.size
         fxProc?.blurRadius = radiusFor(bokehLevel)
         save()
         when {

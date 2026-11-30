@@ -33,59 +33,89 @@ import java.util.concurrent.Executor
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 // =====================================================================================
 //  1. SENSOR: Hybrid Gyro-EIS
 // =====================================================================================
 
 /**
- * Stabilisasi gyro fisika murni di sumbu perangkat (portrait):
- *  - TYPE_GYROSCOPE pada SENSOR_DELAY_FASTEST, kecepatan sudut diintegrasi jadi sudut tiap sumbu.
- *  - Pegas teredam kritis (low-pass) mengikuti sudut; guncangan = sudut - sudut terhaluskan.
- *  - Riwayat 512 sampel (timestamp, guncangan) disimpan supaya tiap frame kamera memakai guncangan
- *    PADA WAKTU FRAME ITU (sinkron timestamp), bukan nilai terbaru, seperti EIS sungguhan.
- * Sumbu: [0] = X (pitch), [1] = Y (yaw), [2] = Z (roll), semua dalam radian.
+ * Mesin gyro ala Photon/Smoothcam. DUA sensor dibaca pada SENSOR_DELAY_FASTEST:
+ *  - TYPE_GAME_ROTATION_VECTOR : orientasi tanpa drift magnetik. Dihitung sebagai kuaternion;
+ *    kuaternion "mulus" mengikutinya lewat pegas teredam kritis (low-pass + spring damping) di
+ *    ruang SO(3). Guncangan = rotasi relatif (kuaternion terhaluskan -> mentah) dalam sumbu badan
+ *    HP: [0]=X (pitch), [1]=Y (yaw), [2]=Z (roll), radian.
+ *  - TYPE_GYROSCOPE : kecepatan sudut mentah. Dipakai untuk mendeteksi PANNING sengaja
+ *    (kompensasi dipudarkan agar gambar tidak "menempel" di batas crop) dan sebagai sumber
+ *    cadangan penuh (integrasi + pegas) kalau HP tidak punya game rotation vector.
+ * Riwayat 512 sampel (timestamp, guncangan, gain) diinterpolasi pada timestamp tiap frame kamera,
+ * sehingga kompensasi sinkron dengan gambar yang dikompensasi.
  */
 class GyroStab(ctx: Context) : SensorEventListener {
     companion object {
-        const val OVERSCAN = 1.12f
+        /** Virtual crop 15%: sisa margin tempat gambar bergeser mengompensasi guncangan. */
+        const val OVERSCAN = 1.15f
         private const val N = 512
     }
 
     private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val sensor: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+    private val rvSensor: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+    private val gySensor: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
     @Volatile var invert = false
     @Volatile var invertProvider: () -> Boolean = { false }
     @Volatile var rateHz = 0
 
-    val available get() = sensor != null
+    val available get() = rvSensor != null || gySensor != null
+    val hasRotationVector get() = rvSensor != null
 
+    // ---- riwayat ----
     private val tsBuf = LongArray(N)
     private val bx = FloatArray(N)
     private val by = FloatArray(N)
     private val bz = FloatArray(N)
+    private val bg = FloatArray(N)
     private var head = 0
     private var count = 0
 
+    // ---- kuaternion (w,x,y,z) ----
+    private val qr = FloatArray(4)         // mentah
+    private val qs = floatArrayOf(1f, 0f, 0f, 0f)   // terhaluskan
+    private val qa = FloatArray(4)
+    private val qb = FloatArray(4)
+    private val qc = FloatArray(4)
+    private val rv3 = FloatArray(3)
+    private val vS = FloatArray(3)         // kecepatan sudut pegas (badan HP)
+    private var primed = false
+    private var qPrev = floatArrayOf(1f, 0f, 0f, 0f)
+    private var tPrev = 0L
+
+    // ---- cadangan: integrasi gyroscope ----
     private val theta = FloatArray(3)
     private val smooth = FloatArray(3)
     private val vel = FloatArray(3)
-    private var last = 0L
+    private var lastGy = 0L
+
+    @Volatile private var wMag = 0f        // kecepatan sudut (rad/s), diperhalus
+    @Volatile private var lastGain = 1f
+
     private var running = false
     private var rateN = 0
     private var rateT0 = 0L
 
-    // frekuensi alami pegas peredam (rad/s) ~ 2.9 Hz: getaran tangan diredam, gerakan sengaja lolos
+    // frekuensi alami pegas peredam (rad/s) ~ 2.9 Hz
     private val omega = 18f
 
     fun start() {
         if (running) return
         running = true
-        last = 0L; rateN = 0; rateT0 = 0L
-        theta.fill(0f); smooth.fill(0f); vel.fill(0f)
+        primed = false; tPrev = 0L; lastGy = 0L; rateN = 0; rateT0 = 0L
+        vS.fill(0f); theta.fill(0f); smooth.fill(0f); vel.fill(0f)
+        qs[0] = 1f; qs[1] = 0f; qs[2] = 0f; qs[3] = 0f
+        wMag = 0f
         synchronized(this) { head = 0; count = 0 }
-        sensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        rvSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        gySensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
     }
 
     fun stop() {
@@ -95,9 +125,87 @@ class GyroStab(ctx: Context) : SensorEventListener {
         rateHz = 0
     }
 
+    // ---------------- kuaternion ----------------
+
+    private fun qmul(a: FloatArray, b: FloatArray, o: FloatArray) {
+        val aw = a[0]; val ax = a[1]; val ay = a[2]; val az = a[3]
+        val bw = b[0]; val bx2 = b[1]; val by2 = b[2]; val bz2 = b[3]
+        o[0] = aw * bw - ax * bx2 - ay * by2 - az * bz2
+        o[1] = aw * bx2 + ax * bw + ay * bz2 - az * by2
+        o[2] = aw * by2 - ax * bz2 + ay * bw + az * bx2
+        o[3] = aw * bz2 + ax * by2 - ay * bx2 + az * bw
+    }
+
+    private fun qconj(a: FloatArray, o: FloatArray) { o[0] = a[0]; o[1] = -a[1]; o[2] = -a[2]; o[3] = -a[3] }
+
+    private fun qnorm(q: FloatArray) {
+        val n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+        if (n > 1e-9f) { q[0] /= n; q[1] /= n; q[2] /= n; q[3] /= n }
+    }
+
+    /** Vektor rotasi (sumbu * sudut) dari kuaternion satuan. */
+    private fun qlog(q: FloatArray, r: FloatArray) {
+        var w = q[0]; var x = q[1]; var y = q[2]; var z = q[3]
+        if (w < 0f) { w = -w; x = -x; y = -y; z = -z }
+        val s = sqrt(x * x + y * y + z * z)
+        if (s < 1e-6f) { r[0] = 2f * x; r[1] = 2f * y; r[2] = 2f * z }
+        else {
+            val k = 2f * atan2(s, w) / s
+            r[0] = x * k; r[1] = y * k; r[2] = z * k
+        }
+    }
+
+    /** Kuaternion dari vektor rotasi v dikali dt. */
+    private fun qexp(v: FloatArray, dt: Float, o: FloatArray) {
+        val m = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        val angle = m * dt
+        if (angle < 1e-8f) {
+            o[0] = 1f; o[1] = 0.5f * v[0] * dt; o[2] = 0.5f * v[1] * dt; o[3] = 0.5f * v[2] * dt
+        } else {
+            val half = angle / 2f
+            val k = sin(half) / m
+            o[0] = cos(half); o[1] = v[0] * k; o[2] = v[1] * k; o[3] = v[2] * k
+        }
+    }
+
+    /** Hitung r = log(conj(a) * b): rotasi relatif a -> b di sumbu badan a. */
+    private fun relRot(a: FloatArray, b: FloatArray, r: FloatArray) {
+        qconj(a, qa)
+        qmul(qa, b, qb)
+        qlog(qb, r)
+    }
+
+    // ---------------- sensor ----------------
+
     override fun onSensorChanged(e: SensorEvent) {
-        val dt = if (last == 0L) 0.005f else ((e.timestamp - last) / 1_000_000_000f).coerceIn(0.0005f, 0.05f)
-        last = e.timestamp
+        when (e.sensor.type) {
+            Sensor.TYPE_GYROSCOPE -> onGyro(e)
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> onRotationVector(e)
+        }
+    }
+
+    private fun gainFor(w: Float) = ((1.4f - w) / 0.9f).coerceIn(0f, 1f)
+
+    private fun push(ts: Long, sx: Float, sy: Float, sz: Float, gain: Float) {
+        synchronized(this) {
+            tsBuf[head] = ts; bx[head] = sx; by[head] = sy; bz[head] = sz; bg[head] = gain
+            head = (head + 1) % N
+            if (count < N) count++
+        }
+        lastGain = gain
+        if (rateT0 == 0L) rateT0 = ts
+        rateN++
+        if (ts - rateT0 >= 1_000_000_000L) { rateHz = rateN; rateN = 0; rateT0 = ts }
+    }
+
+    private fun onGyro(e: SensorEvent) {
+        val w = sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2])
+        wMag += (w - wMag) * 0.25f
+        if (rvSensor != null) return                  // sumber utama = rotation vector
+
+        // cadangan penuh: integrasi gyroscope + pegas
+        val dt = if (lastGy == 0L) 0.005f else ((e.timestamp - lastGy) / 1_000_000_000f).coerceIn(0.0005f, 0.05f)
+        lastGy = e.timestamp
         for (i in 0..2) {
             theta[i] += e.values[i] * dt
             val err = theta[i] - smooth[i]
@@ -105,41 +213,76 @@ class GyroStab(ctx: Context) : SensorEventListener {
             vel[i] += acc * dt
             smooth[i] += vel[i] * dt
         }
-        synchronized(this) {
-            tsBuf[head] = e.timestamp
-            bx[head] = theta[0] - smooth[0]
-            by[head] = theta[1] - smooth[1]
-            bz[head] = theta[2] - smooth[2]
-            head = (head + 1) % N
-            if (count < N) count++
+        push(e.timestamp, theta[0] - smooth[0], theta[1] - smooth[1], theta[2] - smooth[2], gainFor(wMag))
+    }
+
+    private fun onRotationVector(e: SensorEvent) {
+        SensorManager.getQuaternionFromVector(qr, e.values)   // w, x, y, z
+        qnorm(qr)
+        if (!primed) {
+            for (i in 0..3) { qs[i] = qr[i]; qPrev[i] = qr[i] }
+            tPrev = e.timestamp; primed = true
         }
-        if (rateT0 == 0L) rateT0 = e.timestamp
-        rateN++
-        if (e.timestamp - rateT0 >= 1_000_000_000L) { rateHz = rateN; rateN = 0; rateT0 = e.timestamp }
+        val dt = ((e.timestamp - tPrev) / 1_000_000_000f).coerceIn(0.0005f, 0.05f)
+
+        // kecepatan sudut turunan (dipakai bila gyroscope tidak ada)
+        if (gySensor == null) {
+            relRot(qPrev, qr, rv3)
+            val w = sqrt(rv3[0] * rv3[0] + rv3[1] * rv3[1] + rv3[2] * rv3[2]) / dt
+            wMag += (w - wMag) * 0.25f
+        }
+        for (i in 0..3) qPrev[i] = qr[i]
+        tPrev = e.timestamp
+
+        // pegas teredam kritis di SO(3): kuaternion mulus mengejar yang mentah
+        relRot(qs, qr, rv3)
+        for (i in 0..2) {
+            val acc = omega * omega * rv3[i] - 2f * omega * vS[i]
+            vS[i] += acc * dt
+        }
+        qexp(vS, dt, qc)
+        qmul(qs, qc, qa)
+        qnorm(qa)
+        for (i in 0..3) qs[i] = qa[i]
+
+        // guncangan = rotasi relatif (mulus -> mentah)
+        relRot(qs, qr, rv3)
+        push(e.timestamp, rv3[0], rv3[1], rv3[2], gainFor(wMag))
     }
 
     override fun onAccuracyChanged(s: Sensor?, a: Int) {}
 
-    /** Guncangan (rad) pada waktu tsNs; tsNs <= 0 atau di luar riwayat = sampel terbaru. */
+    /**
+     * Guncangan (rad) pada waktu tsNs, diinterpolasi lalu dikali gain anti-panning.
+     * tsNs <= 0 atau di luar riwayat = sampel terbaru.
+     */
     @Synchronized
     fun at(tsNs: Long, out: FloatArray) {
         if (count == 0) { out.fill(0f); return }
         val latest = (head - 1 + N) % N
-        var idx = latest
+        var i0 = latest
+        var i1 = latest
+        var t = 0f
         if (tsNs > 0L && tsNs <= tsBuf[latest] + 200_000_000L) {
             var steps = 0
-            while (steps < count - 1 && tsBuf[idx] > tsNs) { idx = (idx - 1 + N) % N; steps++ }
+            while (steps < count - 1 && tsBuf[i0] > tsNs) { i1 = i0; i0 = (i0 - 1 + N) % N; steps++ }
+            if (i1 != i0 && tsBuf[i1] > tsBuf[i0]) t = ((tsNs - tsBuf[i0]).toFloat() / (tsBuf[i1] - tsBuf[i0]).toFloat()).coerceIn(0f, 1f)
         }
-        out[0] = bx[idx]; out[1] = by[idx]; out[2] = bz[idx]
+        val g = bg[i0] + (bg[i1] - bg[i0]) * t
+        out[0] = (bx[i0] + (bx[i1] - bx[i0]) * t) * g
+        out[1] = (by[i0] + (by[i1] - by[i0]) * t) * g
+        out[2] = (bz[i0] + (bz[i1] - bz[i0]) * t) * g
     }
 
     @Synchronized
     fun debug(): String {
-        if (count == 0) return "gyro: belum ada data (${if (available) "sensor ada" else "TIDAK ada sensor"})"
+        val src = when { rvSensor != null && gySensor != null -> "rotation vector + gyro"; rvSensor != null -> "rotation vector"; gySensor != null -> "gyro"; else -> "TIDAK ada sensor" }
+        if (count == 0) return "gyro ($src): belum ada data"
         val l = (head - 1 + N) % N
         return String.format(
-            java.util.Locale.US, "gyro %d Hz · guncangan X=%.2f° Y=%.2f° Z=%.2f°",
-            rateHz, Math.toDegrees(bx[l].toDouble()), Math.toDegrees(by[l].toDouble()), Math.toDegrees(bz[l].toDouble())
+            java.util.Locale.US, "gyro ($src) %d Hz · X=%.2f° Y=%.2f° Z=%.2f° · ω=%.2f rad/s · gain=%.2f",
+            rateHz, Math.toDegrees(bx[l].toDouble()), Math.toDegrees(by[l].toDouble()),
+            Math.toDegrees(bz[l].toDouble()), wMag, lastGain
         )
     }
 }
