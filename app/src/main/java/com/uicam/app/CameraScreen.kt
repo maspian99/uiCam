@@ -8,6 +8,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -63,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -78,6 +80,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -106,53 +109,97 @@ private val Yellow = Color(0xFFFFD60A)
 private val Red = Color(0xFFFF3B30)
 
 /** Pegas UI tunggal untuk semua interaksi. */
-private fun <T> ui() = spring<T>(dampingRatio = 0.75f, stiffness = 400f)
+private fun <T> ui() = spring<T>(dampingRatio = 0.72f, stiffness = 380f)
 
-// ================= LIQUID GLASS =================
+// ================= REALISTIC LIQUID GLASS =================
 
 /**
- * Material kaca cair: alas semi-transparan (0xFF2C2C2E alfa 0.48), border 1.dp specular
- * (putih 0.65 kiri-atas -> 0.05 tengah -> 0.30 kanan-bawah), bayangan 8.dp, dan pita kilau
- * halus yang bergeser mengikuti kemiringan HP (hanya fase draw, tanpa recomposition).
+ * Kaca optik berlapis:
+ *  1. tint gelap 0xFF1C1C1E alfa 0.45 + gradasi inner glow (terang di atas, bayangan dalam di bawah)
+ *  2. pita kilau halus yang bergeser mengikuti kemiringan HP (GlassTilt, hanya fase draw)
+ *  3. rim spesifik 1.2.dp: putih 0.75 kiri-atas -> transparan di tengah -> 0.35 kanan-bawah,
+ *     ARAH GRADASINYA bergeser mengikuti sensor sehingga kaca tampak memantulkan cahaya
+ *  4. garis tepi dalam (kesan ketebalan kaca) + bayangan luar lembut agar kapsul tampak melayang
+ * Catatan: backdrop blur sungguhan di atas preview kamera tidak dipakai (membunuh FPS); kedalaman
+ * kaca dibuat dari lapisan di atas.
  */
-fun Modifier.liquidGlass(
-    shape: Shape = RoundedCornerShape(22.dp),
-    base: Color = Color(0xFF2C2C2E).copy(alpha = 0.48f)
+fun Modifier.realisticGlass(
+    shape: Shape = RoundedCornerShape(24.dp),
+    tint: Color = Color(0xFF1C1C1E).copy(alpha = 0.45f)
 ): Modifier =
-    this.shadow(8.dp, shape, clip = false, ambientColor = Color(0x33000000), spotColor = Color(0x40000000))
+    this.shadow(12.dp, shape, clip = false, ambientColor = Color(0x40000000), spotColor = Color(0x55000000))
         .clip(shape)
-        .background(base)
-        .background(Brush.linearGradient(listOf(Color.White.copy(0.14f), Color.Transparent, Color.White.copy(0.06f))))
+        .background(tint)
+        .background(
+            Brush.verticalGradient(
+                listOf(Color.White.copy(0.18f), Color.White.copy(0.03f), Color.Transparent, Color.Black.copy(0.14f))
+            )
+        )
         .drawBehind {
-            val cx = size.width * (0.5f + GlassTilt.x * 0.7f)
-            val w = size.width * 0.45f
+            val cx = size.width * (0.5f + GlassTilt.x * 0.8f)
+            val w = size.width * 0.5f
             drawRect(
                 Brush.linearGradient(
-                    colors = listOf(Color.Transparent, Color.White.copy(0.10f), Color.Transparent),
+                    colors = listOf(Color.Transparent, Color.White.copy(0.12f), Color.Transparent),
                     start = Offset(cx - w, 0f), end = Offset(cx + w, size.height)
                 )
             )
         }
-        .border(
-            1.dp,
-            Brush.linearGradient(0f to Color.White.copy(0.65f), 0.5f to Color.White.copy(0.05f), 1f to Color.White.copy(0.30f)),
-            shape
-        )
+        .drawWithContent {
+            drawContent()
+            val tx = GlassTilt.x * 0.35f
+            val ty = GlassTilt.y * 0.2f
+            val rim = Brush.linearGradient(
+                0f to Color.White.copy(0.75f), 0.5f to Color.White.copy(0.04f), 1f to Color.White.copy(0.35f),
+                start = Offset(size.width * tx, size.height * ty),
+                end = Offset(size.width * (1f + tx), size.height * (1f + ty))
+            )
+            drawOutline(shape.createOutline(size, layoutDirection, this), rim, style = Stroke(1.2.dp.toPx()))
+            inset(2.dp.toPx()) {
+                drawOutline(shape.createOutline(this.size, layoutDirection, this), Color.White.copy(0.07f), style = Stroke(1.dp.toPx()))
+            }
+        }
+
+/** Nama lama dipertahankan agar seluruh layar tetap konsisten. */
+fun Modifier.liquidGlass(
+    shape: Shape = RoundedCornerShape(24.dp),
+    base: Color = Color(0xFF1C1C1E).copy(alpha = 0.45f)
+): Modifier = realisticGlass(shape, base)
 
 @Composable
-fun LiquidGlassSurface(
+fun RealisticLiquidGlass(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(22.dp),
+    shape: Shape = RoundedCornerShape(24.dp),
     glow: Boolean = false,
     content: @Composable BoxScope.() -> Unit
 ) {
-    Box(modifier.liquidGlass(shape)) {
+    Box(modifier.realisticGlass(shape)) {
         if (glow) Box(
             Modifier.align(Alignment.TopStart).offset(x = (-24).dp, y = (-24).dp).size(120.dp)
                 .blur(26.dp).background(Color.White.copy(0.14f), CircleShape)
         )
         content()
     }
+}
+
+/** Tombol kaca bulat: ketuk + tekan lama, dengan pantulan membal saat ditekan. */
+@Composable
+private fun GlassCircle(
+    size: Dp, onClick: () -> Unit, onLongClick: (() -> Unit)? = null, content: @Composable () -> Unit
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val sc by animateFloatAsState(if (pressed) 0.9f else 1f, ui(), label = "glassPress")
+    Box(
+        Modifier.size(size).graphicsLayer { scaleX = sc; scaleY = sc }.realisticGlass(CircleShape)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = { pressed = true; tryAwaitRelease(); pressed = false },
+                    onTap = { onClick() },
+                    onLongPress = { onLongClick?.invoke() }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) { content() }
 }
 
 // ================= IKON =================
@@ -260,6 +307,7 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
     var focusKey by remember { mutableIntStateOf(0) }
     var sweep by remember { mutableStateOf(0f) }
     val tick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+    val lensFade = animateFloatAsState(if (engine.lensSwitching) 1f else 0f, tween(120), label = "lensFade")
 
     DisposableEffect(Unit) { level.start(); onDispose { level.stop() } }
     LaunchedEffect(focusPt, focusKey) { if (focusPt != null) { delay(2400); focusPt = null } }
@@ -292,6 +340,7 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
                 }
             )
             if (engine.directActive) AndroidView(factory = { engine.directView }, modifier = Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = lensFade.value * 0.85f }.background(Color.Black))
             if (engine.grid) GridOverlay()
             if (engine.levelOn) LevelOverlay({ level.roll }, isLevel)
             Box(
@@ -317,15 +366,15 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(380.dp)
             .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xC7080614)))))
 
-        // ===== top bar: kiri = format video, kanan = kapsul Flash + Stabilizer + Menu =====
+        // ===== top bar: kiri = lencana kualitas/FPS, kanan = Stabilizer + Flash + Menu 6-titik =====
         Row(
             Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(horizontal = 20.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(Modifier.weight(1f).height(44.dp), contentAlignment = Alignment.CenterStart) {
+            Row(Modifier.weight(1f).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                 val badgeAlpha by animateFloatAsState(if (engine.mode.isVideo) 1f else 0f, ui(), label = "badge")
                 Text(
-                    formatLabel(engine), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    formatLabel(engine), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.graphicsLayer { alpha = badgeAlpha }
                         .clip(RoundedCornerShape(12.dp))
                         .clickable(enabled = engine.mode.isVideo) { tick(); engine.cycleVideoFormat() }
@@ -333,33 +382,23 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
                 )
                 if (engine.recordingNow)
                     Text("● REC", color = Red, fontWeight = FontWeight.Bold, fontSize = 13.sp,
-                        modifier = Modifier.padding(start = 6.dp))
+                        modifier = Modifier.padding(start = 10.dp))
             }
-            val lit = when (engine.stabLevel) {
-                StabLevel.OFF -> false
-                StabLevel.EIS -> engine.stabActive || engine.gyroOn
-                StabLevel.GYRO -> engine.stabActive || engine.gyroOn
-            }
-            Row(
-                Modifier.height(44.dp).liquidGlass(RoundedCornerShape(22.dp)).padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.size(40.dp).clip(CircleShape).clickable { tick(); engine.flash = nextFlash(engine.flash) },
-                    contentAlignment = Alignment.Center) {
-                    Icon24(Ic.BOLT, if (engine.flash != FlashMode.OFF) Yellow else Color.White)
+            val lit = engine.stabOn && (engine.stabActive || engine.gyroOn)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Stabilizer Gyro: ketuk = ON/OFF (GYRO+), tahan = putar OFF/EIS/GYRO+
+                GlassCircle(40.dp, onClick = {
+                    tick()
+                    engine.stabLevel = if (engine.stabOn) StabLevel.OFF else StabLevel.GYRO
+                    engine.bind()
+                }, onLongClick = { tick(); engine.cycleStab() }) {
+                    Icon24(Ic.STAB, if (lit) Yellow else if (engine.stabOn) Yellow.copy(0.55f) else Color.White.copy(0.9f), 20.dp)
                 }
-                Row(
-                    Modifier.height(40.dp).clip(RoundedCornerShape(20.dp)).clickable { tick(); engine.cycleStab() }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Icon24(Ic.STAB, if (lit) Yellow else if (engine.stabOn) Color.White.copy(0.65f) else Color.White.copy(0.5f), 20.dp)
-                    if (engine.stabOn) Text(engine.stabLevel.label, color = if (lit) Yellow else Color.White.copy(0.7f),
-                        fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                GlassCircle(40.dp, onClick = { tick(); engine.flash = nextFlash(engine.flash) }) {
+                    Icon24(Ic.BOLT, if (engine.flash != FlashMode.OFF) Yellow else Color.White, 20.dp)
                 }
-                Box(Modifier.size(40.dp).clip(CircleShape).clickable { tick(); menuOpen = !menuOpen },
-                    contentAlignment = Alignment.Center) {
-                    Icon24(Ic.MENU6, if (menuOpen) Yellow else Color.White)
+                GlassCircle(40.dp, onClick = { tick(); menuOpen = !menuOpen }) {
+                    Icon24(Ic.MENU6, if (menuOpen) Yellow else Color.White, 20.dp)
                 }
             }
         }
@@ -383,7 +422,7 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
                 exit = fadeOut(ui()) + scaleOut(ui(), targetScale = 0.92f, transformOrigin = TransformOrigin(0.5f, 1f))
             ) {
                 Column {
-                    LiquidGlassSurface(Modifier.padding(horizontal = 16.dp).fillMaxWidth(), RoundedCornerShape(34.dp), glow = true) {
+                    RealisticLiquidGlass(Modifier.padding(horizontal = 16.dp).fillMaxWidth(), RoundedCornerShape(34.dp), glow = true) {
                         Column(
                             Modifier.padding(horizontal = 14.dp, vertical = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -394,7 +433,7 @@ fun CameraScreen(engine: CameraEngine, @Suppress("UNUSED_PARAMETER") gyro: GyroS
                                     engine.flash = nextFlash(engine.flash)
                                 }
                                 MenuBtn(
-                                    Ic.APERTURE, "BOKEH",
+                                    Ic.APERTURE, "APERTURE",
                                     if (engine.bokehSource == "ML Kit") CameraEngine.apertureNames[engine.bokehLevel]
                                     else if (engine.bokehSource == "bawaan HP") "HP" else "-",
                                     engine.bokehSource != "-"
@@ -849,7 +888,7 @@ private fun SettingsSheet(engine: CameraEngine, modifier: Modifier, onClose: () 
             }
             LensManager(engine)
 
-            Text("uiCam beta v0.1.7", color = Color.White.copy(0.4f), fontSize = 12.sp)
+            Text("uiCam beta v0.1.8", color = Color.White.copy(0.4f), fontSize = 12.sp)
         }
     }
 }
