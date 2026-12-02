@@ -71,6 +71,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
@@ -154,11 +155,18 @@ fun Modifier.realisticGlass(
                 start = Offset(size.width * tx, size.height * ty),
                 end = Offset(size.width * (1f + tx), size.height * (1f + ty))
             )
-            drawOutline(shape.createOutline(size, layoutDirection, this), rim, style = Stroke(1.2.dp.toPx()))
+            drawPath(outlinePath(shape.createOutline(size, layoutDirection, this)), rim, style = Stroke(1.2.dp.toPx()))
             inset(2.dp.toPx()) {
-                drawOutline(shape.createOutline(this.size, layoutDirection, this), Color.White.copy(0.07f), style = Stroke(1.dp.toPx()))
+                drawPath(outlinePath(shape.createOutline(this.size, layoutDirection, this)), Color.White.copy(0.07f), style = Stroke(1.dp.toPx()))
             }
         }
+
+/** Outline bentuk -> Path (dipakai untuk menggambar rim kaca dengan gradasi dinamis). */
+private fun outlinePath(o: Outline): Path = when (o) {
+    is Outline.Rectangle -> Path().apply { addRect(o.rect) }
+    is Outline.Rounded -> Path().apply { addRoundRect(o.roundRect) }
+    is Outline.Generic -> o.path
+}
 
 /** Nama lama dipertahankan agar seluruh layar tetap konsisten. */
 fun Modifier.liquidGlass(
